@@ -44,6 +44,27 @@ function isInvalidUtf8ByteError(exception: unknown): boolean {
   );
 }
 
+// Bắt lỗi lock_timeout (55P03), statement_timeout (57014) hoặc DB pool timeout (P2024/P2028)
+function isDatabaseTimeoutError(exception: unknown): boolean {
+  if (!(exception instanceof Error)) return false;
+  const code = (exception as { code?: string }).code;
+  if (
+    code === "55P03" ||
+    code === "57014" ||
+    code === "P2024" ||
+    code === "P2028"
+  ) {
+    return true;
+  }
+  const msg = exception.message.toLowerCase();
+  return (
+    msg.includes("lock timeout") ||
+    msg.includes("statement timeout") ||
+    msg.includes("timeout exceeded when trying to connect") ||
+    msg.includes("unable to start a transaction in the given time")
+  );
+}
+
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
   private readonly logger = new Logger(GlobalExceptionFilter.name);
@@ -100,6 +121,22 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         meta: { requestId },
       };
       response.status(400).json(body);
+      return;
+    }
+
+    if (isDatabaseTimeoutError(exception)) {
+      this.logger.warn(
+        `[${requestId}] Database lock/statement/pool timeout: ${exception instanceof Error ? exception.message : String(exception)}`,
+      );
+      const body: ErrorEnvelope = {
+        success: false,
+        error: {
+          code: "SERVICE_UNAVAILABLE",
+          message: "Database is temporarily busy, please retry shortly",
+        },
+        meta: { requestId },
+      };
+      response.status(503).json(body);
       return;
     }
     // Lỗi không xác định (Prisma raw error, bug code...): KHÔNG trả message/stack gốc.

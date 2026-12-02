@@ -1,5 +1,7 @@
 import { Injectable, Optional } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
+import { AccountContentionGate } from "@src/common/concurrency";
+import { ServiceUnavailableError } from "@src/common/domain/errors";
 import {
   ACCOUNT_EVENTS,
   type AccountBalanceChangedEventPayload,
@@ -14,8 +16,31 @@ import {
   MoneyMovementTransactionContext,
   TransactionEntryRecord,
   TransferRecord,
+  UnitOfWorkExecuteOptions,
   UnitOfWorkPort,
 } from "../../application/ports/unit-of-work.port";
+
+function isDbLockOrPoolTimeout(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: string }).code;
+  if (
+    code === "55P03" ||
+    code === "57014" ||
+    code === "P2024" ||
+    code === "P2028"
+  ) {
+    return true;
+  }
+  const msg = error.message.toLowerCase();
+  return (
+    msg.includes("lock timeout") ||
+    msg.includes("statement timeout") ||
+    msg.includes("55p03") ||
+    msg.includes("57014") ||
+    msg.includes("timeout exceeded when trying to connect") ||
+    msg.includes("unable to start a transaction in the given time")
+  );
+}
 
 type PrismaTx = Prisma.TransactionClient;
 
@@ -32,47 +57,77 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly outbox?: OutboxService,
+    @Optional() private readonly contentionGate?: AccountContentionGate,
   ) {}
 
   async execute<T>(
     work: (ctx: MoneyMovementTransactionContext) => Promise<T>,
+    options?: UnitOfWorkExecuteOptions,
   ): Promise<T> {
-    const knownAccounts = new Map<string, AccountIdentityPayload>();
-    const touchedAccountIds = new Set<string>();
+    const runTransaction = async (): Promise<T> => {
+      const knownAccounts = new Map<string, AccountIdentityPayload>();
+      const touchedAccountIds = new Set<string>();
 
-    const { data, outboxEvent } = await this.prisma.$transaction(async (tx) => {
-      const ctx = this.buildContext(tx, knownAccounts, touchedAccountIds);
-      const result = await work(ctx);
+      const poolMetrics =
+        typeof this.prisma.getPoolMetrics === "function"
+          ? this.prisma.getPoolMetrics()
+          : null;
+      const txOptions = {
+        maxWait: poolMetrics?.lockTimeoutMs ?? 2000,
+        timeout: poolMetrics?.statementTimeoutMs ?? 5000,
+      };
 
-      if (touchedAccountIds.size === 0) {
-        return { data: result, outboxEvent: null };
+      let txResult: { data: T; outboxEvent: any };
+      try {
+        txResult = await this.prisma.$transaction(async (tx) => {
+          const ctx = this.buildContext(tx, knownAccounts, touchedAccountIds);
+          const result = await work(ctx);
+
+          if (touchedAccountIds.size === 0) {
+            return { data: result, outboxEvent: null };
+          }
+
+          const accounts = await this.resolveTouchedAccounts(
+            tx,
+            touchedAccountIds,
+            knownAccounts,
+          );
+
+          const eventRecord =
+            await OutboxService.recordInTransaction<AccountBalanceChangedEventPayload>(
+              tx,
+              {
+                aggregateType: "BankAccount",
+                aggregateId: accounts[0].accountId,
+                eventType: ACCOUNT_EVENTS.BALANCE_CHANGED,
+                payload: { accounts },
+              },
+            );
+
+          return { data: result, outboxEvent: eventRecord };
+        }, txOptions);
+      } catch (error) {
+        if (isDbLockOrPoolTimeout(error)) {
+          throw new ServiceUnavailableError(
+            "Database is temporarily busy on this account, please retry shortly",
+            [{ field: "database", reason: "lock_or_pool_timeout" }],
+          );
+        }
+        throw error;
       }
 
-      const accounts = await this.resolveTouchedAccounts(
-        tx,
-        touchedAccountIds,
-        knownAccounts,
-      );
+      if (txResult.outboxEvent && this.outbox) {
+        await this.outbox.dispatchCommitted([txResult.outboxEvent]);
+      }
 
-      const eventRecord =
-        await OutboxService.recordInTransaction<AccountBalanceChangedEventPayload>(
-          tx,
-          {
-            aggregateType: "BankAccount",
-            aggregateId: accounts[0].accountId,
-            eventType: ACCOUNT_EVENTS.BALANCE_CHANGED,
-            payload: { accounts },
-          },
-        );
+      return txResult.data;
+    };
 
-      return { data: result, outboxEvent: eventRecord };
-    });
-
-    if (outboxEvent && this.outbox) {
-      await this.outbox.dispatchCommitted([outboxEvent]);
+    if (this.contentionGate && options?.lockKeys?.length) {
+      return this.contentionGate.runWithKeys(options.lockKeys, runTransaction);
     }
 
-    return data;
+    return runTransaction();
   }
 
   private async resolveTouchedAccounts(
