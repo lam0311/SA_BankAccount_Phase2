@@ -4,6 +4,7 @@ import { ConfigType } from "@nestjs/config";
 import Redis from "ioredis";
 import { jwtConfig, redisConfig } from "@src/common/config";
 import { UnauthorizedError } from "@src/common/domain/errors";
+import { CircuitBreaker } from "@src/common/resilience";
 import { AccountLockedError } from "@src/modules/identity/domain/errors";
 
 export const AUTH_SESSION_SERVICE = Symbol("AUTH_SESSION_SERVICE"); // Nhãn DI để NestJS inject service này
@@ -37,7 +38,9 @@ function sha256(input: string): string {
 export class RedisAuthSessionService implements AuthSessionPort, OnModuleDestroy {
     private readonly logger = new Logger(RedisAuthSessionService.name);
     private readonly redisClient?: Redis;
+    private readonly circuitBreaker: CircuitBreaker;
     private readonly refreshTtlSeconds: number;
+    private shuttingDown = false;
     // Map dự phòng trên RAM khi tắt Docker Redis hoặc chạy Unit Test
     private readonly memStore = new Map<string, { value: string; expiresAtMs: number }>();
 
@@ -46,6 +49,15 @@ export class RedisAuthSessionService implements AuthSessionPort, OnModuleDestroy
         @Optional() @Inject(jwtConfig.KEY) private readonly jwtCfg?: ConfigType<typeof jwtConfig>,
     ) {
         this.refreshTtlSeconds = this.jwtCfg?.refreshTtl ?? 7200; // Mặc định 2 tiếng 
+        this.circuitBreaker = new CircuitBreaker({
+            name: "redis-auth-session",
+            failureThreshold: 5,
+            resetTimeoutMs: 10_000,
+            successThreshold: 2,
+            commandTimeoutMs: 500,
+            halfOpenMaxProbes: 1,
+        });
+
         if (this.redisCfg) {
             this.redisClient = new Redis({
                 host: this.redisCfg.host,
@@ -53,17 +65,34 @@ export class RedisAuthSessionService implements AuthSessionPort, OnModuleDestroy
                 lazyConnect: true,
                 maxRetriesPerRequest: 1,
                 connectTimeout: 2000,
+                commandTimeout: 500,
                 enableOfflineQueue: false,
+            });
+            this.redisClient.on("error", (err) => {
+                this.logger.debug(`Redis auth client error: ${err.message}`);
+                this.circuitBreaker.recordFailure(err.message);
+            });
+            this.redisClient.on("close", () => {
+                if (!this.shuttingDown) {
+                    this.circuitBreaker.tripOpen("redis_auth_connection_closed");
+                }
             });
             this.redisClient.connect().catch((err) => {
                 this.logger.warn(`Redis auth unavailable (${err.message}), using RAM fallback.`);
+                this.circuitBreaker.tripOpen(`initial_connect_failed: ${err.message}`);
             });
         }
     }
 
-    // hàm đọc key từ Redis hoặc Map dự phòng
-    private async getKey(key: string): Promise<string | null> {
-        if (this.redisClient?.status === "ready") return this.redisClient.get(key);
+    private canUseRedis(): boolean {
+        return (
+            Boolean(this.redisClient) &&
+            this.redisClient!.status === "ready" &&
+            this.circuitBreaker.getState() !== "OPEN"
+        );
+    }
+
+    private getFromMem(key: string): string | null {
         const entry = this.memStore.get(key);
         if (!entry || entry.expiresAtMs <= Date.now()) {
             this.memStore.delete(key);
@@ -72,23 +101,48 @@ export class RedisAuthSessionService implements AuthSessionPort, OnModuleDestroy
         return entry.value;
     }
 
+    // hàm đọc key từ Redis hoặc Map dự phòng (bọc Circuit Breaker + timeout 500ms để không bao giờ treo Guard)
+    private async getKey(key: string): Promise<string | null> {
+        if (!this.canUseRedis()) {
+            return this.getFromMem(key);
+        }
+        return this.circuitBreaker.execute<string | null>(
+            async () => this.redisClient!.get(key),
+            () => this.getFromMem(key),
+        );
+    }
+
     // hàm ghi key vào Redis hoặc Map dự phòng
     private async setKey(key: string, value: string, ttlSeconds: number): Promise<void> {
         const ttl = Math.max(1, Math.floor(ttlSeconds));
-        if (this.redisClient?.status === "ready") {
-            await this.redisClient.set(key, value, "EX", ttl);
+        if (!this.canUseRedis()) {
+            this.memStore.set(key, { value, expiresAtMs: Date.now() + ttl * 1000 });
             return;
         }
-        this.memStore.set(key, { value, expiresAtMs: Date.now() + ttl * 1000 });
+        await this.circuitBreaker.execute<void>(
+            async () => {
+                await this.redisClient!.set(key, value, "EX", ttl);
+            },
+            () => {
+                this.memStore.set(key, { value, expiresAtMs: Date.now() + ttl * 1000 });
+            },
+        );
     }
 
     // hàm xóa key khỏi Redis hoặc Map dự phòng
     private async delKey(key: string): Promise<void> {
-        if (this.redisClient?.status === "ready") {
-            await this.redisClient.del(key);
+        if (!this.canUseRedis()) {
+            this.memStore.delete(key);
             return;
         }
-        this.memStore.delete(key);
+        await this.circuitBreaker.execute<void>(
+            async () => {
+                await this.redisClient!.del(key);
+            },
+            () => {
+                this.memStore.delete(key);
+            },
+        );
     }
 
     // khóa vét cạn  => 5 lần sai trong 15 phút -> khóa 5 phút
@@ -174,6 +228,11 @@ export class RedisAuthSessionService implements AuthSessionPort, OnModuleDestroy
     }
 
     async onModuleDestroy(): Promise<void> {
-        if (this.redisClient?.status === "ready") await this.redisClient.quit();
+        this.shuttingDown = true;
+        if (this.redisClient?.status === "ready") {
+            await this.redisClient.quit().catch(() => {});
+        } else if (this.redisClient && this.redisClient.status !== "end") {
+            this.redisClient.disconnect();
+        }
     }
 }

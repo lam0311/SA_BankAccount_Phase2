@@ -3,6 +3,7 @@ import { Inject, Injectable, Logger, OnModuleDestroy, Optional } from "@nestjs/c
 import { ConfigService, ConfigType } from "@nestjs/config";
 import Redis from "ioredis";
 import { redisConfig } from "@src/common/config";
+import { CircuitBreaker } from "@src/common/resilience";
 import {
   RiskCheckResult,
   RiskControlPort,
@@ -88,10 +89,12 @@ function secondsUntilEndOfUtcDay(now: Date): number {
 export class RedisRiskControlService implements RiskControlPort, OnModuleDestroy {
   private readonly logger = new Logger(RedisRiskControlService.name);
   private readonly redis?: Redis;
+  private readonly circuitBreaker: CircuitBreaker;
   private readonly enabled: boolean;
   private readonly dailyLimitVnd: string;
   private readonly velocityMaxTx: number;
   private readonly velocityWindowSeconds: number;
+  private shuttingDown = false;
 
   constructor(
     @Optional()
@@ -105,6 +108,15 @@ export class RedisRiskControlService implements RiskControlPort, OnModuleDestroy
     this.velocityMaxTx = Number(configService?.get<number>("VELOCITY_MAX_TX") ?? 10);
     this.velocityWindowSeconds = Number(configService?.get<number>("VELOCITY_WINDOW_SECONDS") ?? 60);
 
+    this.circuitBreaker = new CircuitBreaker({
+      name: "redis-risk-control",
+      failureThreshold: 5,
+      resetTimeoutMs: 10_000,
+      successThreshold: 2,
+      commandTimeoutMs: 500,
+      halfOpenMaxProbes: 1,
+    });
+
     if (!config) return;
 
     this.redis = new Redis({
@@ -113,16 +125,32 @@ export class RedisRiskControlService implements RiskControlPort, OnModuleDestroy
       lazyConnect: true,
       maxRetriesPerRequest: 1,
       connectTimeout: 2000,
+      commandTimeout: 500,
       enableOfflineQueue: false,
+    });
+
+    this.redis.on("error", (err) => {
+      this.logger.warn(`kiem tra han muc tren redis loi: ${err.message}`);
+      this.circuitBreaker.recordFailure(err.message);
+    });
+
+    this.redis.on("close", () => {
+      if (!this.shuttingDown) {
+        this.circuitBreaker.tripOpen("redis_risk_control_connection_closed");
+      }
     });
 
     this.redis.connect().catch((err) => {
       this.logger.warn(`khong ket noi duoc redis cho risk control: ${err.message}`);
+      this.circuitBreaker.tripOpen(`initial_connect_failed: ${err.message}`);
     });
   }
 
   private isReady(): boolean {
-    return this.redis?.status === "ready";
+    return (
+      this.redis?.status === "ready" &&
+      this.circuitBreaker.getState() !== "OPEN"
+    );
   }
 
   private isSafeNumber(value: string): boolean {
@@ -159,47 +187,50 @@ export class RedisRiskControlService implements RiskControlPort, OnModuleDestroy
     const now = new Date();
     const memberId = randomUUID();
 
-    try {
-      const res = (await this.redis.eval(
-        CHECK_AND_CONSUME_LUA,
-        2,
-        this.dailyKey(accountId, now),
-        this.velocityKey(accountId),
-        amount,
-        this.dailyLimitVnd,
-        String(secondsUntilEndOfUtcDay(now)),
-        String(this.velocityMaxTx),
-        String(this.velocityWindowSeconds),
-        String(now.getTime()),
-        memberId,
-      )) as [string, string];
+    return this.circuitBreaker.execute<RiskCheckResult>(
+      async () => {
+        const res = (await this.redis!.eval(
+          CHECK_AND_CONSUME_LUA,
+          2,
+          this.dailyKey(accountId, now),
+          this.velocityKey(accountId),
+          amount,
+          this.dailyLimitVnd,
+          String(secondsUntilEndOfUtcDay(now)),
+          String(this.velocityMaxTx),
+          String(this.velocityWindowSeconds),
+          String(now.getTime()),
+          memberId,
+        )) as [string, string];
 
-      const status = res[0];
-      const metric = res[1];
+        const status = res[0];
+        const metric = res[1];
 
-      if (status === "VELOCITY_LIMIT_EXCEEDED") {
+        if (status === "VELOCITY_LIMIT_EXCEEDED") {
+          return {
+            status: "VELOCITY_LIMIT_EXCEEDED",
+            velocityCount: Number(metric),
+          };
+        }
+
+        if (status === "DAILY_LIMIT_EXCEEDED") {
+          return {
+            status: "DAILY_LIMIT_EXCEEDED",
+            dailySpent: metric,
+          };
+        }
+
         return {
-          status: "VELOCITY_LIMIT_EXCEEDED",
-          velocityCount: Number(metric),
-        };
-      }
-
-      if (status === "DAILY_LIMIT_EXCEEDED") {
-        return {
-          status: "DAILY_LIMIT_EXCEEDED",
+          status: "OK",
+          memberId,
           dailySpent: metric,
         };
-      }
-
-      return {
-        status: "OK",
-        memberId,
-        dailySpent: metric,
-      };
-    } catch (err) {
-      this.logger.warn(`kiem tra han muc tren redis loi: ${(err as Error).message}`);
-      return { status: "SKIPPED" };
-    }
+      },
+      () => {
+        this.logger.warn("kiem tra han muc tren redis loi hoac timeout, tam bo qua (fail-open)");
+        return { status: "SKIPPED" };
+      },
+    );
   }
 
   async releaseOutflow(
@@ -212,23 +243,29 @@ export class RedisRiskControlService implements RiskControlPort, OnModuleDestroy
     }
 
     const now = new Date();
-    try {
-      await this.redis.eval(
-        RELEASE_RISK_LUA,
-        2,
-        this.dailyKey(accountId, now),
-        this.velocityKey(accountId),
-        amount,
-        memberId ?? "",
-      );
-    } catch (err) {
-      this.logger.warn(`hoan tac han muc tren redis loi: ${(err as Error).message}`);
-    }
+    await this.circuitBreaker.execute<void>(
+      async () => {
+        await this.redis!.eval(
+          RELEASE_RISK_LUA,
+          2,
+          this.dailyKey(accountId, now),
+          this.velocityKey(accountId),
+          amount,
+          memberId ?? "",
+        );
+      },
+      () => {
+        this.logger.warn("hoan tac han muc tren redis loi hoac timeout");
+      },
+    );
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.shuttingDown = true;
     if (this.redis?.status === "ready") {
-      await this.redis.quit();
+      await this.redis.quit().catch(() => {});
+    } else if (this.redis && this.redis.status !== "end") {
+      this.redis.disconnect();
     }
   }
 }

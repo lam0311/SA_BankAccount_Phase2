@@ -10,12 +10,37 @@ import type { PrismaAccountQueryRepository } from '@src/modules/accounts/infrast
 // Shared in-memory Redis store + Pub/Sub broker cho toàn bộ mock clients trong test
 const sharedStore = new Map<string, string>();
 const pubSubBroker = new EventEmitter();
+const createdRedisClients: MockRedis[] = [];
 let failNextConnect = false;
 
 class MockRedis extends EventEmitter {
   status: string = 'wait';
+  readonly options: Record<string, unknown>;
   private subscribedChannels = new Set<string>();
   private brokerListeners = new Map<string, (msg: string) => void>();
+
+  constructor(options: Record<string, unknown> = {}) {
+    super();
+    this.options = options;
+    createdRedisClients.push(this);
+  }
+
+  private assertWritable(): Promise<never> | null {
+    if (this.status === 'ready') return null;
+    if (this.options.enableOfflineQueue === false) {
+      return Promise.reject(
+        new Error("Stream isn't writeable and enableOfflineQueue options is false"),
+      );
+    }
+    // Mô phỏng hành vi thật của ioredis khi thiếu enableOfflineQueue: false -> treo vô hạn chờ reconnect
+    return new Promise<never>(() => {});
+  }
+
+  simulateDisconnect(): void {
+    this.status = 'close';
+    this.emit('error', new Error('ECONNRESET'));
+    this.emit('close');
+  }
 
   async connect(): Promise<void> {
     if (failNextConnect) {
@@ -27,19 +52,25 @@ class MockRedis extends EventEmitter {
   }
 
   async get(key: string): Promise<string | null> {
+    const blocked = this.assertWritable();
+    if (blocked) return blocked;
     return sharedStore.has(key) ? sharedStore.get(key)! : null;
   }
 
   async setex(key: string, _ttl: number, value: string): Promise<'OK'> {
+    const blocked = this.assertWritable();
+    if (blocked) return blocked;
     sharedStore.set(key, value);
     return 'OK';
   }
 
-  duplicate(): MockRedis {
-    return new MockRedis();
+  duplicate(options?: Record<string, unknown>): MockRedis {
+    return new MockRedis({ ...this.options, ...(options ?? {}) });
   }
 
   async del(...keys: string[]): Promise<number> {
+    const blocked = this.assertWritable();
+    if (blocked) return blocked;
     let deleted = 0;
     for (const k of keys) {
       if (sharedStore.delete(k)) deleted++;
@@ -56,6 +87,8 @@ class MockRedis extends EventEmitter {
     _matchLiteral: string,
     pattern: string,
   ): Promise<[string, string[]]> {
+    const blocked = this.assertWritable();
+    if (blocked) return blocked;
     const prefix = pattern.endsWith('*') ? pattern.slice(0, -1) : pattern;
     const matched = [...sharedStore.keys()].filter((k) =>
       pattern.endsWith('*') ? k.startsWith(prefix) : k === pattern,
@@ -76,6 +109,8 @@ class MockRedis extends EventEmitter {
   }
 
   async publish(channel: string, message: string): Promise<number> {
+    const blocked = this.assertWritable();
+    if (blocked) return blocked;
     // Phát bất đồng bộ qua microtask giống mạng Redis thực tế
     setImmediate(() => {
       pubSubBroker.emit(channel, message);
@@ -106,7 +141,7 @@ class MockRedis extends EventEmitter {
 jest.mock('ioredis', () => {
   return {
     __esModule: true,
-    default: jest.fn(() => new MockRedis()),
+    default: jest.fn((options?: Record<string, unknown>) => new MockRedis(options)),
   };
 });
 
@@ -123,6 +158,7 @@ describe('MultiLevelCacheService (TSK-17: Single-Flight & Multi-Node Pub/Sub)', 
 
   beforeEach(() => {
     sharedStore.clear();
+    createdRedisClients.length = 0;
     failNextConnect = false;
   });
 
@@ -337,6 +373,67 @@ describe('MultiLevelCacheService (TSK-17: Single-Flight & Multi-Node Pub/Sub)', 
       expect(listener).not.toHaveBeenCalled();
     });
 
+    it('tách riêng options an toàn cho command client (fail-fast) và subscriber client (Pub/Sub reconnect)', async () => {
+      await createCacheNode();
+      expect(createdRedisClients.length).toBeGreaterThanOrEqual(2);
+      const [commandClient, subscriberClient] = createdRedisClients;
+
+      expect(commandClient.options.enableOfflineQueue).toBe(false);
+      expect(commandClient.options.maxRetriesPerRequest).toBe(1);
+      expect(commandClient.options.connectTimeout).toBe(2000);
+      expect(commandClient.options.commandTimeout).toBe(500);
+
+      expect(subscriberClient.options.enableOfflineQueue).toBe(true);
+      expect(subscriberClient.options.maxRetriesPerRequest).toBeNull();
+      expect(subscriberClient.options.connectTimeout).toBe(2000);
+      expect(subscriberClient.options.commandTimeout).toBeUndefined();
+    });
+
+    it('tự động re-subscribe và xóa sạch L1 RAM (l1Cache.clear) khi redisSubscriber kết nối lại sau sự cố', async () => {
+      const node1 = await createCacheNode();
+      const node2 = await createCacheNode();
+
+      // createdRedisClients: [n1Cmd, n1Sub, n2Cmd, n2Sub]
+      const node2Subscriber = createdRedisClients[3];
+      const subscribeSpy = jest.spyOn(node2Subscriber, 'subscribe');
+
+      const staleKey = 'accounts:id:acc-stale-during-outage';
+      await node1.set(staleKey, { balance: '1000000' }, 60);
+      await node2.get(staleKey);
+      expect(node2.hasInL1(staleKey)).toBe(true);
+
+      // 1. Giả lập subscriber trên Node 2 bị đứt kết nối (socket close)
+      node2Subscriber.simulateDisconnect();
+
+      // 2. Giả lập Redis sống lại và subscriber kết nối lại ('ready')
+      node2Subscriber.status = 'ready';
+      node2Subscriber.emit('ready');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      // Phải tự động subscribe lại kênh invalidation VÀ xóa sạch toàn bộ L1 cũ (0% stale data)
+      expect(subscribeSpy).toHaveBeenCalledWith(CACHE_INVALIDATION_CHANNEL);
+      expect(node2.hasInL1(staleKey)).toBe(false);
+
+      // 3. Sau khi reconnect, Node 1 cập nhật & del() vẫn đồng bộ xóa L1 sang Node 2 bình thường
+      const freshKey = 'accounts:id:acc-after-reconnect';
+      await node1.set(freshKey, { balance: '2000000' }, 60);
+      await node2.get(freshKey);
+      expect(node2.hasInL1(freshKey)).toBe(true);
+
+      const evictedAfterReconnect = new Promise<void>((resolve) => {
+        const unsub = node2.onL1Invalidated((msg) => {
+          if (msg.type === 'key' && msg.target === freshKey) {
+            unsub();
+            resolve();
+          }
+        });
+      });
+
+      await node1.del(freshKey);
+      await evictedAfterReconnect;
+      expect(node2.hasInL1(freshKey)).toBe(false);
+    });
+
     it('chạy ổn định ở chế độ suy giảm (L1-only) khi Redis mất kết nối', async () => {
       failNextConnect = true;
       const cache = new MultiLevelCacheService(redisCfg);
@@ -353,8 +450,33 @@ describe('MultiLevelCacheService (TSK-17: Single-Flight & Multi-Node Pub/Sub)', 
       expect(results[0]).toEqual({ balance: '777' });
       expect(cache.hasInL1('accounts:id:degraded')).toBe(true);
 
+      // del thông thường khi Redis tắt: xóa sạch L1 và kết thúc ngay, không treo
+      await cache.del('accounts:id:degraded');
+      expect(cache.hasInL1('accounts:id:degraded')).toBe(false);
+
       // Đảm bảo channel constant được export đúng
       expect(CACHE_INVALIDATION_CHANNEL).toBe('sa_bank:cache:l1:invalidate');
+    });
+
+    it('del / delByPattern fail-fast khi Redis ngắt kết nối giữa chừng và ném lỗi ngay khi throwOnError: true', async () => {
+      const cache = await createCacheNode();
+      await cache.set('accounts:id:mid', { balance: '500' }, 60);
+      await cache.set('accounts:user:u9:list:ALL:p1:l20', { items: [], total: 0 }, 30);
+
+      // Ngắt kết nối toàn bộ mock client giữa chừng (giả lập docker stop redis)
+      for (const client of createdRedisClients) {
+        client.simulateDisconnect();
+      }
+
+      // Không có throwOnError: vẫn xóa L1 và không treo
+      await expect(cache.del('accounts:id:mid')).resolves.toBeUndefined();
+      expect(cache.hasInL1('accounts:id:mid')).toBe(false);
+
+      // Có throwOnError: true (như OutboxService): xóa L1 và reject ngay (< 100ms) để OutboxRelayWorker retry sau
+      await expect(
+        cache.delByPattern('accounts:user:u9:*', { throwOnError: true }),
+      ).rejects.toThrow();
+      expect(cache.hasInL1('accounts:user:u9:list:ALL:p1:l20')).toBe(false);
     });
   });
 });

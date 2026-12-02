@@ -3,6 +3,11 @@ import { Inject, Injectable, Logger, OnModuleDestroy, Optional } from "@nestjs/c
 import { ConfigType } from "@nestjs/config";
 import Redis from "ioredis";
 import { redisConfig } from "@src/common/config";
+import {
+  CircuitBreaker,
+  CircuitBreakerSnapshot,
+  CircuitState,
+} from "@src/common/resilience";
 import type { TransactionEntryRecord } from "../../application/ports/unit-of-work.port";
 import {
   AccountBalanceCache,
@@ -11,6 +16,8 @@ import {
   ReserveResult,
   ReserveStatus,
 } from "../../application/ports/balance-reservation.port";
+
+export const REDIS_RESERVATION_CIRCUIT_BREAKER = "REDIS_RESERVATION_CIRCUIT_BREAKER";
 
 const CACHE_TTL = 300;
 const MAX_SAFE_AMOUNT = 9_007_199_254_740_991n;
@@ -114,6 +121,8 @@ redis.call('EXPIRE', accKey, ttl)
 return 1
 `;
 
+const LOCK_SETTLEMENT_KEY = "lock:withdraw:settlement";
+
 // lua lay 1 lo lenh tu dau hang doi va cat khoi danh sach trong cung 1 lenh
 const POP_BATCH_LUA = `
 local queueKey = KEYS[1]
@@ -123,6 +132,35 @@ if #items > 0 then
   redis.call('LTRIM', queueKey, #items, -1)
 end
 return items
+`;
+
+// lua xac nhan xoa lo lenh dau hang doi chi khi phan tu dau khop expectedFirstId
+const ACK_BATCH_LUA = `
+local queueKey = KEYS[1]
+local count = tonumber(ARGV[1])
+local expectedFirstId = ARGV[2]
+if expectedFirstId and expectedFirstId ~= '' then
+  local headRaw = redis.call('LINDEX', queueKey, 0)
+  if not headRaw then
+    return 0
+  end
+  local ok, head = pcall(cjson.decode, headRaw)
+  if not ok or type(head) ~= 'table' or tostring(head['id']) ~= expectedFirstId then
+    return 0
+  end
+end
+redis.call('LTRIM', queueKey, count, -1)
+return 1
+`;
+
+// lua nha khoa phan tan dung ownerId de tranh worker khac xoa nham khoa
+const RELEASE_SETTLEMENT_LOCK_LUA = `
+local lockKey = KEYS[1]
+local ownerId = ARGV[1]
+if redis.call('GET', lockKey) == ownerId then
+  return redis.call('DEL', lockKey)
+end
+return 0
 `;
 
 function toTransactionRecord(item: QueuedWithdrawalItem): TransactionEntryRecord {
@@ -147,12 +185,35 @@ export class RedisAtomicReservationService
 {
   private readonly logger = new Logger(RedisAtomicReservationService.name);
   private readonly redis?: Redis;
+  private readonly circuitBreaker: CircuitBreaker;
+  private shuttingDown = false;
+  private hasDisconnected = false;
 
   constructor(
     @Optional()
     @Inject(redisConfig.KEY)
     config?: ConfigType<typeof redisConfig>,
+    @Optional()
+    @Inject(REDIS_RESERVATION_CIRCUIT_BREAKER)
+    circuitBreaker?: CircuitBreaker,
   ) {
+    this.circuitBreaker =
+      circuitBreaker ??
+      new CircuitBreaker({
+        name: "redis-balance-reservation",
+        failureThreshold: 5,
+        resetTimeoutMs: 10_000,
+        successThreshold: 2,
+        commandTimeoutMs: 500,
+        halfOpenMaxProbes: 1,
+      });
+
+    this.circuitBreaker.onStateChange((from, to, reason) => {
+      this.logger.warn(
+        `[CircuitBreaker:redis-balance-reservation] ${from} -> ${to} (${reason})`,
+      );
+    });
+
     if (!config) return;
 
     // ket noi redis voi che do khong xep hang lenh khi mat mang de fallback nhanh sang db
@@ -162,16 +223,92 @@ export class RedisAtomicReservationService
       lazyConnect: true,
       maxRetriesPerRequest: 1,
       connectTimeout: 2000,
+      commandTimeout: 500,
       enableOfflineQueue: false,
+    });
+
+    this.redis.on("error", (err) => {
+      this.logger.warn(`redis reservation error: ${err.message}`);
+      this.circuitBreaker.recordFailure(err.message);
+    });
+
+    this.redis.on("close", () => {
+      if (!this.shuttingDown) {
+        this.hasDisconnected = true;
+        this.circuitBreaker.tripOpen("redis_connection_closed");
+      }
+    });
+
+    this.redis.on("ready", () => {
+      // Khi Redis sống lại sau sự cố, xóa các key số dư cũ (res:account:*) có thể bị lệch
+      // với các giao dịch fallback đã ghi xuống Postgres trong lúc Redis tắt (giữ nguyên queue settlement)
+      if (this.hasDisconnected) {
+        this.hasDisconnected = false;
+        void this.clearStaleAccountKeysAfterReconnect();
+      }
     });
 
     this.redis.connect().catch((err) => {
       this.logger.warn(`khong ket noi duoc redis, chuyen sang dung db lock: ${err.message}`);
+      this.hasDisconnected = true;
+      this.circuitBreaker.tripOpen(`initial_connect_failed: ${err.message}`);
     });
+  }
+
+  private async clearStaleAccountKeysAfterReconnect(): Promise<void> {
+    if (!this.redis || !this.isReady() || typeof this.redis.scan !== "function") return;
+    try {
+      let cursor = "0";
+      do {
+        const [nextCursor, keys] = await this.redis.scan(
+          cursor,
+          "MATCH",
+          "res:account:*",
+          "COUNT",
+          100,
+        );
+        cursor = nextCursor;
+        if (keys.length > 0) {
+          await this.redis.del(...keys);
+        }
+      } while (cursor !== "0");
+    } catch (err) {
+      this.logger.warn(
+        `xoa key so du cu sau khi redis ket noi lai that bai: ${(err as Error).message}`,
+      );
+    }
+  }
+
+  getCircuitState(): CircuitState {
+    return this.circuitBreaker.getState();
+  }
+
+  getCircuitSnapshot(): CircuitBreakerSnapshot {
+    return this.circuitBreaker.getSnapshot();
+  }
+
+  async waitUntilReady(timeoutMs: number = 3000): Promise<boolean> {
+    if (!this.redis) return false;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (this.redis.status === "ready") {
+        return true;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return false;
   }
 
   private isReady(): boolean {
     return this.redis?.status === "ready";
+  }
+
+  private canUseRedis(): boolean {
+    return (
+      Boolean(this.redis) &&
+      this.isReady() &&
+      this.circuitBreaker.getState() !== "OPEN"
+    );
   }
 
   private accKey(accountId: string): string {
@@ -196,42 +333,44 @@ export class RedisAtomicReservationService
   }
 
   async seedAccount(data: AccountBalanceCache): Promise<void> {
-    if (!this.isReady() || !this.redis || !this.isSafeNumber(data.balance)) return;
+    if (!this.canUseRedis() || !this.isSafeNumber(data.balance)) return;
 
-    try {
-      await this.redis.eval(
-        SEED_LUA,
-        1,
-        this.accKey(data.accountId),
-        data.userId,
-        data.status,
-        data.balance,
-        String(CACHE_TTL),
-      );
-    } catch (err) {
-      this.logger.warn(`seed so du len redis that bai: ${(err as Error).message}`);
-    }
+    await this.circuitBreaker.execute<void>(
+      async () => {
+        await this.redis!.eval(
+          SEED_LUA,
+          1,
+          this.accKey(data.accountId),
+          data.userId,
+          data.status,
+          data.balance,
+          String(CACHE_TTL),
+        );
+      },
+      () => undefined,
+    );
   }
 
   async syncAccount(data: AccountBalanceCache): Promise<void> {
-    if (!this.isReady() || !this.redis) return;
+    if (!this.canUseRedis()) return;
 
     if (!this.isSafeNumber(data.balance)) {
       await this.invalidate(data.accountId);
       return;
     }
 
-    try {
-      const key = this.accKey(data.accountId);
-      await this.redis.hset(key, {
-        userId: data.userId,
-        status: data.status,
-        balance: data.balance,
-      });
-      await this.redis.expire(key, CACHE_TTL);
-    } catch (err) {
-      this.logger.warn(`dong bo so du len redis that bai: ${(err as Error).message}`);
-    }
+    await this.circuitBreaker.execute<void>(
+      async () => {
+        const key = this.accKey(data.accountId);
+        await this.redis!.hset(key, {
+          userId: data.userId,
+          status: data.status,
+          balance: data.balance,
+        });
+        await this.redis!.expire(key, CACHE_TTL);
+      },
+      () => undefined,
+    );
   }
 
   async reserveDebit(
@@ -241,152 +380,240 @@ export class RedisAtomicReservationService
     idempotencyKey?: string,
     description?: string | null,
   ): Promise<ReserveResult> {
-    if (!this.isReady() || !this.redis || !this.isSafeNumber(amount)) {
+    if (!this.redis || !this.isSafeNumber(amount)) {
       return { status: "FALLBACK" };
     }
 
-    try {
-      const txId = randomUUID();
-      const createdAt = new Date().toISOString();
-      const hasDesc = description !== undefined && description !== null ? "1" : "0";
-
-      const res = (await this.redis.eval(
-        DEBIT_LUA,
-        3,
-        this.accKey(accountId),
-        this.idemKey(accountId, idempotencyKey),
-        SETTLEMENT_QUEUE_KEY,
-        userId,
-        amount,
-        String(CACHE_TTL),
-        txId,
-        createdAt,
-        hasDesc,
-        description ?? "",
-        idempotencyKey ?? "",
-        accountId,
-      )) as [ReserveStatus, string];
-
-      const status = res[0];
-      const payload = res[1];
-
-      if (status === "OK") {
-        const parsed = JSON.parse(payload) as QueuedWithdrawalItem;
-        return {
-          status: "OK",
-          remainingBalance: parsed.balanceAfter,
-          queuedTransaction: toTransactionRecord(parsed),
-        };
-      }
-
-      if (status === "REPLAY") {
-        // neu key cu chi luu "1" (tu luong dong bo) thi cho xuong db lay hoa don cu
-        if (payload === "1") {
-          return { status: "REPLAY" };
+    return this.circuitBreaker.execute<ReserveResult>(
+      async () => {
+        if (!this.isReady()) {
+          throw new Error(`Redis client not ready (status: ${this.redis!.status})`);
         }
-        const parsed = JSON.parse(payload) as QueuedWithdrawalItem;
-        return {
-          status: "REPLAY",
-          replayedTransaction: toTransactionRecord(parsed),
-        };
-      }
 
-      return { status, remainingBalance: payload };
-    } catch (err) {
-      this.logger.warn(`chay lua tru tien loi, dung db lock: ${(err as Error).message}`);
-      return { status: "FALLBACK" };
-    }
+        const txId = randomUUID();
+        const createdAt = new Date().toISOString();
+        const hasDesc = description !== undefined && description !== null ? "1" : "0";
+
+        const res = (await this.redis!.eval(
+          DEBIT_LUA,
+          3,
+          this.accKey(accountId),
+          this.idemKey(accountId, idempotencyKey),
+          SETTLEMENT_QUEUE_KEY,
+          userId,
+          amount,
+          String(CACHE_TTL),
+          txId,
+          createdAt,
+          hasDesc,
+          description ?? "",
+          idempotencyKey ?? "",
+          accountId,
+        )) as [ReserveStatus, string];
+
+        const status = res[0];
+        const payload = res[1];
+
+        if (status === "OK") {
+          const parsed = JSON.parse(payload) as QueuedWithdrawalItem;
+          return {
+            status: "OK",
+            remainingBalance: parsed.balanceAfter,
+            queuedTransaction: toTransactionRecord(parsed),
+          };
+        }
+
+        if (status === "REPLAY") {
+          // neu key cu chi luu "1" (tu luong dong bo) thi cho xuong db lay hoa don cu
+          if (payload === "1") {
+            return { status: "REPLAY" };
+          }
+          const parsed = JSON.parse(payload) as QueuedWithdrawalItem;
+          return {
+            status: "REPLAY",
+            replayedTransaction: toTransactionRecord(parsed),
+          };
+        }
+
+        return { status, remainingBalance: payload };
+      },
+      () => ({ status: "FALLBACK" }),
+    );
   }
 
   async releaseDebit(accountId: string, amount: string): Promise<void> {
-    if (!this.isReady() || !this.redis || !this.isSafeNumber(amount)) return;
+    if (!this.canUseRedis() || !this.isSafeNumber(amount)) return;
 
-    try {
-      await this.redis.eval(
-        RELEASE_LUA,
-        1,
-        this.accKey(accountId),
-        amount,
-        String(CACHE_TTL),
-      );
-    } catch (err) {
-      this.logger.warn(`hoan tien tren redis loi: ${(err as Error).message}`);
+    let failed = false;
+    await this.circuitBreaker.execute<void>(
+      async () => {
+        await this.redis!.eval(
+          RELEASE_LUA,
+          1,
+          this.accKey(accountId),
+          amount,
+          String(CACHE_TTL),
+        );
+      },
+      () => {
+        failed = true;
+      },
+    );
+
+    if (failed) {
       await this.invalidate(accountId);
     }
   }
 
   async markIdempotencyKey(accountId: string, idempotencyKey: string): Promise<void> {
-    if (!this.isReady() || !this.redis) return;
+    if (!this.canUseRedis()) return;
 
-    try {
-      await this.redis.set(this.idemKey(accountId, idempotencyKey), "1", "EX", CACHE_TTL);
-    } catch (err) {
-      this.logger.warn(`luu idempotency key tren redis loi: ${(err as Error).message}`);
-    }
+    await this.circuitBreaker.execute<void>(
+      async () => {
+        await this.redis!.set(this.idemKey(accountId, idempotencyKey), "1", "EX", CACHE_TTL);
+      },
+      () => undefined,
+    );
   }
 
   async invalidate(accountId: string): Promise<void> {
-    if (!this.isReady() || !this.redis) return;
+    if (!this.canUseRedis()) return;
 
-    try {
-      await this.redis.del(this.accKey(accountId));
-    } catch (err) {
-      this.logger.warn(`xoa cache so du tren redis loi: ${(err as Error).message}`);
-    }
+    await this.circuitBreaker.execute<void>(
+      async () => {
+        await this.redis!.del(this.accKey(accountId));
+      },
+      () => undefined,
+    );
+  }
+
+  async peekSettlementBatch(limit: number): Promise<QueuedWithdrawalItem[]> {
+    if (!this.canUseRedis() || limit <= 0) return [];
+
+    return this.circuitBreaker.execute<QueuedWithdrawalItem[]>(
+      async () => {
+        const rawItems = await this.redis!.lrange(SETTLEMENT_QUEUE_KEY, 0, limit - 1);
+        return rawItems.map((raw) => JSON.parse(raw) as QueuedWithdrawalItem);
+      },
+      () => [],
+    );
+  }
+
+  async ackSettlementBatch(count: number, expectedFirstId?: string): Promise<void> {
+    if (!this.canUseRedis() || count <= 0) return;
+
+    await this.circuitBreaker.execute<void>(
+      async () => {
+        if (expectedFirstId) {
+          await this.redis!.eval(
+            ACK_BATCH_LUA,
+            1,
+            SETTLEMENT_QUEUE_KEY,
+            String(count),
+            expectedFirstId,
+          );
+          return;
+        }
+        await this.redis!.ltrim(SETTLEMENT_QUEUE_KEY, count, -1);
+      },
+      () => undefined,
+    );
+  }
+
+  async acquireSettlementLock(ownerId: string, ttlMs = 5000): Promise<boolean> {
+    if (!this.canUseRedis()) return false;
+
+    return this.circuitBreaker.execute<boolean>(
+      async () => {
+        const result = await this.redis!.set(
+          LOCK_SETTLEMENT_KEY,
+          ownerId,
+          "PX",
+          ttlMs,
+          "NX",
+        );
+        return result === "OK";
+      },
+      () => false,
+    );
+  }
+
+  async releaseSettlementLock(ownerId: string): Promise<void> {
+    if (!this.canUseRedis()) return;
+
+    await this.circuitBreaker.execute<void>(
+      async () => {
+        await this.redis!.eval(
+          RELEASE_SETTLEMENT_LOCK_LUA,
+          1,
+          LOCK_SETTLEMENT_KEY,
+          ownerId,
+        );
+      },
+      () => undefined,
+    );
   }
 
   async popSettlementBatch(limit: number): Promise<QueuedWithdrawalItem[]> {
-    if (!this.isReady() || !this.redis || limit <= 0) return [];
+    if (!this.canUseRedis() || limit <= 0) return [];
 
-    try {
-      const rawItems = (await this.redis.eval(
-        POP_BATCH_LUA,
-        1,
-        SETTLEMENT_QUEUE_KEY,
-        String(limit),
-      )) as string[];
+    return this.circuitBreaker.execute<QueuedWithdrawalItem[]>(
+      async () => {
+        const rawItems = (await this.redis!.eval(
+          POP_BATCH_LUA,
+          1,
+          SETTLEMENT_QUEUE_KEY,
+          String(limit),
+        )) as string[];
 
-      return rawItems.map((raw) => JSON.parse(raw) as QueuedWithdrawalItem);
-    } catch (err) {
-      this.logger.warn(`lay lo lenh tu hang doi redis loi: ${(err as Error).message}`);
-      return [];
-    }
+        return rawItems.map((raw) => JSON.parse(raw) as QueuedWithdrawalItem);
+      },
+      () => [],
+    );
   }
 
   async requeueSettlementBatch(items: QueuedWithdrawalItem[]): Promise<void> {
-    if (!this.isReady() || !this.redis || items.length === 0) return;
+    if (!this.canUseRedis() || items.length === 0) return;
 
-    try {
-      // day nguoc lai vao dau danh sach de giu dung thu tu cu
-      const reversed = [...items].reverse().map((item) => JSON.stringify(item));
-      await this.redis.lpush(SETTLEMENT_QUEUE_KEY, ...reversed);
-    } catch (err) {
-      this.logger.error(`tra nguoc lenh vao hang doi redis that bai: ${(err as Error).message}`);
-    }
+    await this.circuitBreaker.execute<void>(
+      async () => {
+        // day nguoc lai vao dau danh sach de giu dung thu tu cu
+        const reversed = [...items].reverse().map((item) => JSON.stringify(item));
+        await this.redis!.lpush(SETTLEMENT_QUEUE_KEY, ...reversed);
+      },
+      () => undefined,
+    );
   }
 
   async acquireInitLock(accountId: string): Promise<boolean> {
-    if (!this.isReady() || !this.redis) return true;
-    try {
-      const res = await this.redis.set(this.initLockKey(accountId), "1", "PX", 3000, "NX");
-      return res === "OK";
-    } catch {
-      return true;
-    }
+    if (!this.canUseRedis()) return true;
+
+    return this.circuitBreaker.execute<boolean>(
+      async () => {
+        const res = await this.redis!.set(this.initLockKey(accountId), "1", "PX", 3000, "NX");
+        return res === "OK";
+      },
+      () => true,
+    );
   }
 
   async releaseInitLock(accountId: string): Promise<void> {
-    if (!this.isReady() || !this.redis) return;
-    try {
-      await this.redis.del(this.initLockKey(accountId));
-    } catch (err) {
-      this.logger.warn(`xoa khoa khoi tao redis loi: ${(err as Error).message}`);
-    }
+    if (!this.canUseRedis()) return;
+
+    await this.circuitBreaker.execute<void>(
+      async () => {
+        await this.redis!.del(this.initLockKey(accountId));
+      },
+      () => undefined,
+    );
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.shuttingDown = true;
     if (this.redis?.status === "ready") {
-      await this.redis.quit();
+      await this.redis.quit().catch(() => {});
+    } else if (this.redis && this.redis.status !== "end") {
+      this.redis.disconnect();
     }
   }
 }

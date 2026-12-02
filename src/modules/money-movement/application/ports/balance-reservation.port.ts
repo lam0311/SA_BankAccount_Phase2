@@ -56,6 +56,13 @@ export interface BalanceReservationPort {
   releaseDebit(accountId: string, amount: string): Promise<void>;
   markIdempotencyKey(accountId: string, idempotencyKey: string): Promise<void>;
   invalidate(accountId: string): Promise<void>;
+  // doc toi da limit lenh rut tu dau hang doi redis ma CHUA xoa (Peek -> Commit DB -> Ack)
+  peekSettlementBatch?(limit: number): Promise<QueuedWithdrawalItem[]>;
+  // xac nhan xoa count lenh da commit xong xuong postgres khoi dau hang doi redis (chi xoa khi khop expectedFirstId)
+  ackSettlementBatch?(count: number, expectedFirstId?: string): Promise<void>;
+  // khoa phan tan dam bao chi 1 worker instance drainQueue tai 1 thoi diem
+  acquireSettlementLock?(ownerId: string, ttlMs?: number): Promise<boolean>;
+  releaseSettlementLock?(ownerId: string): Promise<void>;
   // lay toi da limit lenh rut tu dau hang doi redis de worker ghi theo lo
   popSettlementBatch?(limit: number): Promise<QueuedWithdrawalItem[]>;
   // day nguoc lai dau hang doi neu postgres gap loi tam thoi
