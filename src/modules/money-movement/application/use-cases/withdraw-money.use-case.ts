@@ -161,7 +161,7 @@ export class WithdrawMoneyUseCase {
         });
 
         return { transaction, isReplay: false };
-      });
+      }, { lockKeys: [command.accountId] });
 
       if (result.isReplay) {
         if (reserved) {

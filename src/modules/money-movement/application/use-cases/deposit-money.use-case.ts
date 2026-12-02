@@ -86,7 +86,7 @@ export class DepositMoneyUseCase {
       });
 
       return { transaction, isReplay: false };
-    });
+    }, { lockKeys: [command.accountId] });
 
     // nap tien thanh cong thi xoa so du cu tren redis de lan rut sau lay so du moi
     if (!result.isReplay) {

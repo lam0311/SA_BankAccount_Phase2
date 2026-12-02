@@ -98,8 +98,13 @@ export interface MoneyMovementTransactionContext {
   };
 }
 
+export interface UnitOfWorkExecuteOptions {
+  readonly lockKeys?: readonly string[];
+}
+
 export interface UnitOfWorkPort {
   execute<T>(
     work: (ctx: MoneyMovementTransactionContext) => Promise<T>,
+    options?: UnitOfWorkExecuteOptions,
   ): Promise<T>;
 }

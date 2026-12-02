@@ -1,4 +1,5 @@
 import { Module } from "@nestjs/common";
+import { AccountContentionGate } from "@src/common/concurrency";
 import { OutboxService } from "@src/infrastructure/outbox";
 import { PrismaModule } from "@src/infrastructure/prisma/prisma.module";
 import { PrismaService } from "@src/infrastructure/prisma/prisma.service";
@@ -50,9 +51,12 @@ import { WithdrawSettlementWorker } from "./infrastructure/workers/withdraw-sett
     },
     {
       provide: UNIT_OF_WORK,
-      useFactory: (prisma: PrismaService, outbox: OutboxService) =>
-        new PrismaUnitOfWork(prisma, outbox),
-      inject: [PrismaService, OutboxService],
+      useFactory: (
+        prisma: PrismaService,
+        outbox: OutboxService,
+        contentionGate: AccountContentionGate,
+      ) => new PrismaUnitOfWork(prisma, outbox, contentionGate),
+      inject: [PrismaService, OutboxService, AccountContentionGate],
     },
     {
       provide: TRANSACTION_QUERY,

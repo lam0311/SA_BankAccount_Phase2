@@ -161,7 +161,7 @@ export class TransferMoneyUseCase {
         });
 
         return { transfer: transferRecord, isReplay: false };
-      });
+      }, { lockKeys: [command.sourceAccountId, `acc_no:${command.destinationAccountNumber}`] });
     } catch (error) {
       if (riskMemberId) {
         await this.riskControl?.releaseOutflow(

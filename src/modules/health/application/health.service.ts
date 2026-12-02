@@ -2,7 +2,10 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { ErrorDetail, ServiceUnavailableError } from '@src/common/domain/errors';
 import { MultiLevelCacheService } from '@src/infrastructure/cache/multi-level-cache.service';
-import { PrismaService } from '@src/infrastructure/prisma';
+import {
+  type DatabasePoolMetrics,
+  PrismaService,
+} from '@src/infrastructure/prisma';
 import { BcryptPasswordHasher } from '@src/modules/identity/infrastructure/security/bcrypt-password-hasher';
 import {
   type ComponentHealthStatus,
@@ -14,6 +17,7 @@ import {
 export interface LatencyComponentHealth {
   readonly status: ComponentHealthStatus;
   readonly latencyMs: number;
+  readonly pool?: DatabasePoolMetrics;
 }
 
 export interface PiscinaComponentHealth {
@@ -117,9 +121,15 @@ export class HealthService {
         timeoutPromise,
       ]);
 
+      const pool =
+        typeof this.prisma.getPoolMetrics === 'function'
+          ? this.prisma.getPoolMetrics()
+          : undefined;
+
       return {
         status: 'OK',
         latencyMs: Number((performance.now() - start).toFixed(2)),
+        ...(pool ? { pool } : {}),
       };
     } catch (error) {
       this.logger.warn(

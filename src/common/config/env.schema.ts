@@ -38,6 +38,55 @@ class EnvironmentVariables {
   @IsNotEmpty()
   DATABASE_URL!: string;
 
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(2)
+  @Max(100)
+  DB_POOL_MAX: number = 25;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(100)
+  @Max(30000)
+  DB_CONNECTION_TIMEOUT_MS: number = 2000;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(100)
+  @Max(30000)
+  DB_LOCK_TIMEOUT_MS: number = 2000;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(500)
+  @Max(60000)
+  DB_STATEMENT_TIMEOUT_MS: number = 5000;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(32)
+  HOT_ACCOUNT_MAX_CONCURRENT: number = 3;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(5000)
+  HOT_ACCOUNT_MAX_QUEUE: number = 50;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(50)
+  @Max(30000)
+  HOT_ACCOUNT_QUEUE_TIMEOUT_MS: number = 1500;
+
   @IsString()
   @IsNotEmpty()
   JWT_ACCESS_SECRET!: string;
