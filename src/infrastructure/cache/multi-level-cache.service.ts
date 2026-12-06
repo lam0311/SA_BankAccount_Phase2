@@ -20,11 +20,41 @@ export interface CacheInvalidationMessage {
 
 export interface GetOrSetOptions {
   readonly cacheNull?: boolean;
+  readonly indexKey?: string;
 }
 
 type InvalidationListener = (message: CacheInvalidationMessage) => void;
 
-const DEFAULT_SCAN_COUNT = 100;
+const DEFAULT_SCAN_COUNT = 1000;
+
+// Xóa đồng thời danh sách key chỉ định + các key con nằm trong Set index + phát Pub/Sub trong 1 RTT duy nhất (O(1))
+const INVALIDATE_KEYS_AND_INDEX_LUA = `
+local channel = ARGV[1]
+local originId = ARGV[2]
+local indexKey = ARGV[3]
+local pattern = ARGV[4]
+local keyCount = #KEYS
+
+if keyCount > 0 then
+  redis.call('UNLINK', unpack(KEYS))
+  for i = 1, keyCount do
+    redis.call('PUBLISH', channel, cjson.encode({ originId = originId, type = 'key', target = KEYS[i] }))
+  end
+end
+
+if indexKey ~= '' then
+  local members = redis.call('SMEMBERS', indexKey)
+  if #members > 0 then
+    redis.call('UNLINK', unpack(members))
+    redis.call('DEL', indexKey)
+  end
+  if pattern ~= '' then
+    redis.call('PUBLISH', channel, cjson.encode({ originId = originId, type = 'pattern', target = pattern }))
+  end
+end
+
+return 1
+`;
 
 @Injectable()
 export class MultiLevelCacheService implements OnModuleDestroy {
@@ -328,7 +358,7 @@ export class MultiLevelCacheService implements OnModuleDestroy {
         (value !== null && value !== undefined) || options.cacheNull === true;
 
       if (shouldCache && !this.invalidatedInFlight.has(key)) {
-        await this.set(key, value, ttlSeconds);
+        await this.set(key, value, ttlSeconds, options.indexKey);
       }
 
       return value;
@@ -345,7 +375,12 @@ export class MultiLevelCacheService implements OnModuleDestroy {
     }
   }
 
-  async set(key: string, value: unknown, ttlSeconds: number = 60): Promise<void> {
+  async set(
+    key: string,
+    value: unknown,
+    ttlSeconds: number = 60,
+    indexKey?: string,
+  ): Promise<void> {
     const serialized = JSON.stringify(value);
 
     // Ghi vào L1
@@ -360,10 +395,80 @@ export class MultiLevelCacheService implements OnModuleDestroy {
 
     await this.circuitBreaker.execute<void>(
       async () => {
-        await this.redisClient.setex(key, ttlSeconds, serialized);
+        if (indexKey && typeof this.redisClient.sadd === 'function') {
+          const indexTtl = Math.max(ttlSeconds + 5, 60);
+          await Promise.all([
+            this.redisClient.setex(key, ttlSeconds, serialized),
+            this.redisClient.sadd(indexKey, key),
+            this.redisClient.expire(indexKey, indexTtl),
+          ]);
+        } else {
+          await this.redisClient.setex(key, ttlSeconds, serialized);
+        }
       },
       () => undefined,
     );
+  }
+
+  async invalidateKeysAndIndex(
+    keys: readonly string[],
+    indexKey?: string,
+    pattern?: string,
+    options?: CacheInvalidateOptions,
+  ): Promise<void> {
+    for (const key of keys) {
+      this.evictLocalKey(key);
+    }
+    if (pattern) {
+      this.evictL1ByPattern(pattern);
+    }
+
+    if (!this.canUseRedis()) {
+      if (options?.throwOnError) {
+        throw new Error('Redis cache unavailable (circuit open or disconnected)');
+      }
+      return;
+    }
+
+    if (typeof this.redisClient.eval !== 'function') {
+      await Promise.all([
+        ...keys.map((key) => this.del(key, options)),
+        ...(pattern ? [this.delByPattern(pattern, options)] : []),
+      ]);
+      return;
+    }
+
+    let capturedError: unknown = null;
+    const completed = await this.circuitBreaker.execute<boolean>(
+      async () => {
+        try {
+          await this.redisClient.eval(
+            INVALIDATE_KEYS_AND_INDEX_LUA,
+            keys.length,
+            ...keys,
+            CACHE_INVALIDATION_CHANNEL,
+            this.instanceId,
+            indexKey ?? '',
+            pattern ?? '',
+          );
+          return true;
+        } catch (error) {
+          capturedError = error;
+          throw error;
+        }
+      },
+      () => false,
+    );
+
+    if (!completed) {
+      const err =
+        capturedError ??
+        new Error('Redis Lua invalidation timed out or circuit open');
+      this.logger.error(`Redis Lua invalidation error: ${err}`);
+      if (options?.throwOnError) {
+        throw err;
+      }
+    }
   }
 
   async del(key: string, options?: CacheInvalidateOptions): Promise<void> {
@@ -380,8 +485,10 @@ export class MultiLevelCacheService implements OnModuleDestroy {
     const completed = await this.circuitBreaker.execute<boolean>(
       async () => {
         try {
-          await this.redisClient.del(key);
-          await this.publishInvalidation('key', key);
+          await Promise.all([
+            this.redisClient.del(key),
+            this.publishInvalidation('key', key),
+          ]);
           return true;
         } catch (error) {
           capturedError = error;

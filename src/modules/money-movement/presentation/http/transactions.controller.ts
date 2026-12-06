@@ -49,6 +49,7 @@ export class TransactionController {
   @ApiResponse(errorResponse(400, 'VALIDATION_ERROR hoặc thiếu/sai định dạng Idempotency-Key'))
   @ApiResponse(errorResponse(404, 'ACCOUNT_NOT_FOUND: Account not found or not owned by user'))
   @ApiResponse(errorResponse(409, 'INSUFFICIENT_FUNDS, ACCOUNT_NOT_ACTIVE hoặc IDEMPOTENCY_KEY_REUSED'))
+  @ApiResponse(errorResponse(429, 'RATE_LIMIT_EXCEEDED: vượt giới hạn tốc độ giao dịch'))
   @ApiParam({ name: 'accountId', description: 'UUID of the bank account', format: 'uuid' })
   @RateLimit({ tier: 'transactions', capacity: 30, windowMs: 10_000 })
   @Post(':accountId/transactions')

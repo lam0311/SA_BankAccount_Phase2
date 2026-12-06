@@ -487,6 +487,15 @@ export class RedisAtomicReservationService
     );
   }
 
+  async hasPendingSettlement(): Promise<boolean> {
+    if (!this.canUseRedis()) return false;
+
+    return this.circuitBreaker.execute<boolean>(
+      async () => (await this.redis!.llen(SETTLEMENT_QUEUE_KEY)) > 0,
+      () => false,
+    );
+  }
+
   async peekSettlementBatch(limit: number): Promise<QueuedWithdrawalItem[]> {
     if (!this.canUseRedis() || limit <= 0) return [];
 

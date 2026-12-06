@@ -18,6 +18,7 @@ export const accountCacheKeys = {
     limit: number,
   ) => `accounts:user:${userId}:list:${status ?? 'ALL'}:p${page}:l${limit}`,
   userListPattern: (userId: string) => `accounts:user:${userId}:*`,
+  userListIndex: (userId: string) => `accounts:user:${userId}:list_keys`,
 };
 
 @Injectable()
@@ -28,21 +29,33 @@ export class AccountCacheInvalidator implements AccountCachePort {
     input: InvalidateAccountCacheInput,
     options?: AccountCacheInvalidateOptions,
   ): Promise<void> {
-    const tasks: Promise<void>[] = [
-      options
-        ? this.cache.del(accountCacheKeys.byId(input.id), options)
-        : this.cache.del(accountCacheKeys.byId(input.id)),
-    ];
-
+    const exactKeys = [accountCacheKeys.byId(input.id)];
     if (input.accountNumber) {
-      const accNoKey = accountCacheKeys.byAccountNumber(input.accountNumber);
-      tasks.push(
-        options ? this.cache.del(accNoKey, options) : this.cache.del(accNoKey),
-      );
+      exactKeys.push(accountCacheKeys.byAccountNumber(input.accountNumber));
     }
 
-    if (input.userId) {
-      const listPattern = accountCacheKeys.userListPattern(input.userId);
+    const indexKey = input.userId
+      ? accountCacheKeys.userListIndex(input.userId)
+      : undefined;
+    const listPattern = input.userId
+      ? accountCacheKeys.userListPattern(input.userId)
+      : undefined;
+
+    if (typeof this.cache.invalidateKeysAndIndex === 'function') {
+      await this.cache.invalidateKeysAndIndex(
+        exactKeys,
+        indexKey,
+        listPattern,
+        options,
+      );
+      return;
+    }
+
+    const tasks: Promise<void>[] = exactKeys.map((key) =>
+      options ? this.cache.del(key, options) : this.cache.del(key),
+    );
+
+    if (listPattern) {
       tasks.push(
         options
           ? this.cache.delByPattern(listPattern, options)
@@ -57,7 +70,12 @@ export class AccountCacheInvalidator implements AccountCachePort {
     userId: string,
     options?: AccountCacheInvalidateOptions,
   ): Promise<void> {
+    const indexKey = accountCacheKeys.userListIndex(userId);
     const pattern = accountCacheKeys.userListPattern(userId);
+    if (typeof this.cache.invalidateKeysAndIndex === 'function') {
+      await this.cache.invalidateKeysAndIndex([], indexKey, pattern, options);
+      return;
+    }
     if (options) {
       await this.cache.delByPattern(pattern, options);
       return;

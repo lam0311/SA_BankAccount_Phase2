@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
   EVENT_BUS,
@@ -30,8 +30,12 @@ type OutboxCapableTx = Prisma.TransactionClient & {
 };
 
 @Injectable()
-export class OutboxService {
+export class OutboxService implements OnModuleDestroy {
   private readonly logger = new Logger(OutboxService.name);
+  private readonly pendingProcessedIds = new Set<string>();
+  private flushTimer: NodeJS.Timeout | null = null;
+  private activeFlush: Promise<void> | null = null;
+  private shuttingDown = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -104,10 +108,7 @@ export class OutboxService {
 
     try {
       await this.eventBus.publish(integrationEvent);
-      await this.prisma.outboxEvent.updateMany({
-        where: { id: record.id, processedAt: null },
-        data: { processedAt: new Date(), lastError: null },
-      });
+      this.scheduleProcessedMark(record.id);
       return true;
     } catch (error) {
       const reason =
@@ -131,5 +132,62 @@ export class OutboxService {
       }
       return false;
     }
+  }
+
+  private scheduleProcessedMark(recordId: string): void {
+    this.pendingProcessedIds.add(recordId);
+    if (this.shuttingDown) {
+      void this.flushProcessedMarks();
+      return;
+    }
+    if (this.flushTimer) return;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      void this.flushProcessedMarks();
+    }, 15);
+    this.flushTimer.unref();
+  }
+
+  async flushProcessedMarks(): Promise<void> {
+    if (this.activeFlush) {
+      await this.activeFlush;
+      if (this.pendingProcessedIds.size === 0) return;
+    }
+    if (this.pendingProcessedIds.size === 0) return;
+
+    const run = async (): Promise<void> => {
+      while (this.pendingProcessedIds.size > 0) {
+        const ids = Array.from(this.pendingProcessedIds);
+        this.pendingProcessedIds.clear();
+        try {
+          if (typeof this.prisma.outboxEvent?.updateMany === 'function') {
+            await this.prisma.outboxEvent.updateMany({
+              where: { id: { in: ids }, processedAt: null },
+              data: { processedAt: new Date(), lastError: null },
+            });
+          }
+        } catch (err) {
+          this.logger.warn(
+            `Failed to batch-mark outbox events processed: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
+      }
+    };
+
+    this.activeFlush = run().finally(() => {
+      this.activeFlush = null;
+    });
+    await this.activeFlush;
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    this.shuttingDown = true;
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    await this.flushProcessedMarks();
   }
 }
