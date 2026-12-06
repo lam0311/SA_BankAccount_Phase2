@@ -48,6 +48,15 @@ export class IdempotencyKeyReusedError extends AppError {
   }
 }
 
+export class TransferInProgressError extends AppError {
+  readonly errorCode = 'TRANSFER_IN_PROGRESS';
+  readonly httpStatus = 409;
+
+  constructor(message = 'A transfer with this idempotency key is currently in progress') {
+    super(message);
+  }
+}
+
 export class AccountFrozenError extends AppError {
   readonly errorCode = 'ACCOUNT_FROZEN';
   readonly httpStatus = 409;

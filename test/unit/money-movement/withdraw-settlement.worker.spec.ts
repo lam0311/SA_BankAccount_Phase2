@@ -214,6 +214,203 @@ describe('withdraw settlement worker va luong ghi nen', () => {
       expect(maxConcurrent).toBe(1);
       expect(prisma.$transaction).toHaveBeenCalledTimes(1);
     });
+
+    it('che do Peek -> Commit -> Ack: chi goi ackSettlementBatch SAU KHI persistBatch commit thanh cong', async () => {
+      const batch: QueuedWithdrawalItem[] = [
+        {
+          id: 'tx-peek-1',
+          accountId: 'acc-1',
+          userId: 'user-1',
+          amount: '10000',
+          balanceAfter: '90000',
+          description: null,
+          idempotencyKey: 'k-peek-1',
+          createdAt: '2026-11-26T00:00:00.000Z',
+        },
+      ];
+
+      const callOrder: string[] = [];
+      const mockTx = {
+        $queryRaw: jest.fn<AnyAsyncFn>().mockResolvedValue([]),
+        bankAccount: {
+          update: jest.fn<AnyAsyncFn>().mockImplementation(async () => {
+            callOrder.push('db_update');
+            return { id: 'acc-1', userId: 'user-1', accountNumber: '100000000001' };
+          }),
+        },
+        financialTransaction: {
+          findMany: jest.fn<AnyAsyncFn>().mockResolvedValue([]),
+          createMany: jest.fn<AnyAsyncFn>().mockResolvedValue({ count: 1 }),
+        },
+        outboxEvent: {
+          create: jest.fn<AnyAsyncFn>().mockResolvedValue({
+            id: 'evt-peek-1',
+            aggregateType: 'BankAccount',
+            aggregateId: 'acc-1',
+            eventType: 'account.balance.changed',
+            payload: { accounts: [] },
+            createdAt: new Date(),
+          }),
+        },
+      };
+
+      const prisma = {
+        $transaction: jest.fn(async (cb: (tx: typeof mockTx) => Promise<unknown>) => cb(mockTx)),
+      } as unknown as PrismaService;
+
+      const peek = jest.fn<AnyAsyncFn>().mockImplementationOnce(async () => {
+        callOrder.push('peek');
+        return batch;
+      }).mockResolvedValue([]);
+      const ack = jest.fn<AnyAsyncFn>().mockImplementation(async () => {
+        callOrder.push('ack');
+      });
+
+      const reservation: BalanceReservationPort = {
+        seedAccount: jest.fn<BalanceReservationPort['seedAccount']>(),
+        syncAccount: jest.fn<BalanceReservationPort['syncAccount']>(),
+        reserveDebit: jest.fn<BalanceReservationPort['reserveDebit']>(),
+        releaseDebit: jest.fn<BalanceReservationPort['releaseDebit']>(),
+        markIdempotencyKey: jest.fn<BalanceReservationPort['markIdempotencyKey']>(),
+        invalidate: jest.fn<BalanceReservationPort['invalidate']>(),
+        peekSettlementBatch: peek,
+        ackSettlementBatch: ack,
+      };
+
+      const worker = new WithdrawSettlementWorker(prisma, reservation);
+      const settled = await worker.flush();
+
+      expect(settled).toBe(1);
+      expect(callOrder).toEqual(['peek', 'db_update', 'ack']);
+      expect(ack).toHaveBeenCalledWith(1, 'tx-peek-1');
+    });
+
+    it('che do Peek -> Commit -> Ack: KHONG goi ackSettlementBatch neu DB loi (du lieu con nguyen tren Redis)', async () => {
+      const batch: QueuedWithdrawalItem[] = [
+        {
+          id: 'tx-peek-fail',
+          accountId: 'acc-1',
+          userId: 'user-1',
+          amount: '10000',
+          balanceAfter: '90000',
+          description: null,
+          idempotencyKey: 'k-peek-fail',
+          createdAt: '2026-11-26T00:00:00.000Z',
+        },
+      ];
+
+      const prisma = {
+        $transaction: jest.fn<AnyAsyncFn>().mockRejectedValue(new Error('db_down')),
+      } as unknown as PrismaService;
+
+      const ack = jest.fn<AnyAsyncFn>();
+      const reservation: BalanceReservationPort = {
+        seedAccount: jest.fn<BalanceReservationPort['seedAccount']>(),
+        syncAccount: jest.fn<BalanceReservationPort['syncAccount']>(),
+        reserveDebit: jest.fn<BalanceReservationPort['reserveDebit']>(),
+        releaseDebit: jest.fn<BalanceReservationPort['releaseDebit']>(),
+        markIdempotencyKey: jest.fn<BalanceReservationPort['markIdempotencyKey']>(),
+        invalidate: jest.fn<BalanceReservationPort['invalidate']>(),
+        peekSettlementBatch: jest.fn<AnyAsyncFn>().mockResolvedValueOnce(batch),
+        ackSettlementBatch: ack,
+      };
+
+      const worker = new WithdrawSettlementWorker(prisma, reservation);
+      await expect(worker.flush()).rejects.toThrow('db_down');
+      expect(ack).not.toHaveBeenCalled();
+    });
+
+    it('lay va nha khoa phan tan khi co nhieu worker instance cung chay', async () => {
+      const batch: QueuedWithdrawalItem[] = [
+        {
+          id: 'tx-lock-1',
+          accountId: 'acc-1',
+          userId: 'user-1',
+          amount: '10000',
+          balanceAfter: '90000',
+          description: null,
+          idempotencyKey: 'k-lock-1',
+          createdAt: '2026-11-26T00:00:00.000Z',
+        },
+      ];
+      const mockTx = {
+        bankAccount: {
+          update: jest.fn<AnyAsyncFn>().mockResolvedValue({
+            id: 'acc-1',
+            userId: 'user-1',
+            accountNumber: '100000000001',
+          }),
+        },
+        financialTransaction: {
+          findMany: jest.fn<AnyAsyncFn>().mockResolvedValue([]),
+          createMany: jest.fn<AnyAsyncFn>().mockResolvedValue({ count: 1 }),
+        },
+        outboxEvent: {
+          create: jest.fn<AnyAsyncFn>().mockResolvedValue({ id: 'evt-lock-1' }),
+        },
+      };
+      const prisma = {
+        $transaction: jest.fn(async (cb: (tx: typeof mockTx) => Promise<unknown>) => cb(mockTx)),
+      } as unknown as PrismaService;
+
+      const acquireLock = jest.fn<AnyAsyncFn>().mockResolvedValue(true);
+      const releaseLock = jest.fn<AnyAsyncFn>().mockResolvedValue(undefined);
+      const peek = jest.fn<AnyAsyncFn>().mockResolvedValueOnce(batch).mockResolvedValue([]);
+      const ack = jest.fn<AnyAsyncFn>().mockResolvedValue(undefined);
+
+      const reservation: BalanceReservationPort = {
+        seedAccount: jest.fn<BalanceReservationPort['seedAccount']>(),
+        syncAccount: jest.fn<BalanceReservationPort['syncAccount']>(),
+        reserveDebit: jest.fn<BalanceReservationPort['reserveDebit']>(),
+        releaseDebit: jest.fn<BalanceReservationPort['releaseDebit']>(),
+        markIdempotencyKey: jest.fn<BalanceReservationPort['markIdempotencyKey']>(),
+        invalidate: jest.fn<BalanceReservationPort['invalidate']>(),
+        peekSettlementBatch: peek,
+        ackSettlementBatch: ack,
+        acquireSettlementLock: acquireLock,
+        releaseSettlementLock: releaseLock,
+      };
+
+      const worker = new WithdrawSettlementWorker(prisma, reservation);
+      const settled = await worker.flush();
+
+      expect(settled).toBe(1);
+      expect(acquireLock).toHaveBeenCalledWith(expect.any(String), 5000);
+      expect(ack).toHaveBeenCalledWith(1, 'tx-lock-1');
+      expect(releaseLock).toHaveBeenCalledWith(acquireLock.mock.calls[0][0]);
+    });
+
+    it('bo qua neu khoa phan tan dang bi worker khac giu va hang doi da trong', async () => {
+      const prisma = {
+        $transaction: jest.fn<AnyAsyncFn>(),
+      } as unknown as PrismaService;
+
+      const acquireLock = jest.fn<AnyAsyncFn>().mockResolvedValue(false);
+      const releaseLock = jest.fn<AnyAsyncFn>().mockResolvedValue(undefined);
+      const peek = jest.fn<AnyAsyncFn>().mockResolvedValue([]);
+      const ack = jest.fn<AnyAsyncFn>();
+
+      const reservation: BalanceReservationPort = {
+        seedAccount: jest.fn<BalanceReservationPort['seedAccount']>(),
+        syncAccount: jest.fn<BalanceReservationPort['syncAccount']>(),
+        reserveDebit: jest.fn<BalanceReservationPort['reserveDebit']>(),
+        releaseDebit: jest.fn<BalanceReservationPort['releaseDebit']>(),
+        markIdempotencyKey: jest.fn<BalanceReservationPort['markIdempotencyKey']>(),
+        invalidate: jest.fn<BalanceReservationPort['invalidate']>(),
+        peekSettlementBatch: peek,
+        ackSettlementBatch: ack,
+        acquireSettlementLock: acquireLock,
+        releaseSettlementLock: releaseLock,
+      };
+
+      const worker = new WithdrawSettlementWorker(prisma, reservation);
+      const settled = await worker.flush();
+
+      expect(settled).toBe(0);
+      expect(ack).not.toHaveBeenCalled();
+      expect(releaseLock).not.toHaveBeenCalled();
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
   });
 
   describe('use case phoi hop voi worker', () => {

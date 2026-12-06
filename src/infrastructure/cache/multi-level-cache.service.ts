@@ -4,6 +4,7 @@ import { ConfigType } from '@nestjs/config';
 import Redis from 'ioredis';
 import { LRUCache } from 'lru-cache';
 import redisConfig from '@src/common/config/redis.config';
+import { CircuitBreaker } from '@src/common/resilience';
 
 export const CACHE_INVALIDATION_CHANNEL = 'sa_bank:cache:l1:invalidate';
 
@@ -19,11 +20,41 @@ export interface CacheInvalidationMessage {
 
 export interface GetOrSetOptions {
   readonly cacheNull?: boolean;
+  readonly indexKey?: string;
 }
 
 type InvalidationListener = (message: CacheInvalidationMessage) => void;
 
-const DEFAULT_SCAN_COUNT = 100;
+const DEFAULT_SCAN_COUNT = 1000;
+
+// Xóa đồng thời danh sách key chỉ định + các key con nằm trong Set index + phát Pub/Sub trong 1 RTT duy nhất (O(1))
+const INVALIDATE_KEYS_AND_INDEX_LUA = `
+local channel = ARGV[1]
+local originId = ARGV[2]
+local indexKey = ARGV[3]
+local pattern = ARGV[4]
+local keyCount = #KEYS
+
+if keyCount > 0 then
+  redis.call('UNLINK', unpack(KEYS))
+  for i = 1, keyCount do
+    redis.call('PUBLISH', channel, cjson.encode({ originId = originId, type = 'key', target = KEYS[i] }))
+  end
+end
+
+if indexKey ~= '' then
+  local members = redis.call('SMEMBERS', indexKey)
+  if #members > 0 then
+    redis.call('UNLINK', unpack(members))
+    redis.call('DEL', indexKey)
+  end
+  if pattern ~= '' then
+    redis.call('PUBLISH', channel, cjson.encode({ originId = originId, type = 'pattern', target = pattern }))
+  end
+end
+
+return 1
+`;
 
 @Injectable()
 export class MultiLevelCacheService implements OnModuleDestroy {
@@ -32,6 +63,10 @@ export class MultiLevelCacheService implements OnModuleDestroy {
   private readonly redisClient: Redis;
   private readonly redisSubscriber: Redis;
   private readonly l1Cache: LRUCache<string, string>;
+  private readonly circuitBreaker: CircuitBreaker;
+  private shuttingDown = false;
+  private hasSubscriberDisconnected = false;
+  private subscribingPromise: Promise<void> | null = null;
 
   // TSK-17: Single-Flight (gom concurrent cache-miss vào 1 Promise) & chống Stale Write-Back
   private readonly inFlight = new Map<string, Promise<unknown>>();
@@ -49,24 +84,55 @@ export class MultiLevelCacheService implements OnModuleDestroy {
       ttl: 15 * 1000, // TTL mặc định L1: 15 giây
     });
 
-    // 2. Tầng L2: Redis Cache dùng chung
+    // Circuit Breaker bảo vệ luồng đọc/xóa cache L2 — fail-fast < 0.1ms khi Redis sập/treo
+    // halfOpenMaxProbes = 3 để trọn bộ 1 lệnh invalidateAccount (Promise.all 3 key) thăm dò sạch sẽ
+    this.circuitBreaker = new CircuitBreaker({
+      name: 'redis-multi-level-cache',
+      failureThreshold: 5,
+      resetTimeoutMs: 10_000,
+      successThreshold: 2,
+      commandTimeoutMs: 500,
+      halfOpenMaxProbes: 3,
+    });
+
+    // 2. Tầng L2: Redis Cache dùng chung (enableOfflineQueue: false để không treo request khi Redis tắt)
     const redisOptions = {
       host: this.config.host,
       port: this.config.port,
       lazyConnect: true,
-      maxRetriesPerRequest: 2,
+      maxRetriesPerRequest: 1,
+      connectTimeout: 2000,
+      commandTimeout: 500,
+      enableOfflineQueue: false,
+    };
+
+    // Tách riêng cấu hình cho Pub/Sub subscriber (tránh xung đột với enableOfflineQueue/commandTimeout khi reconnect)
+    const subscriberOptions = {
+      host: this.config.host,
+      port: this.config.port,
+      lazyConnect: true,
+      connectTimeout: 2000,
+      commandTimeout: undefined,
+      enableOfflineQueue: true,
+      maxRetriesPerRequest: null,
     };
 
     this.redisClient = new Redis(redisOptions);
     this.redisClient.on('error', (err) => {
       this.logger.debug(`Redis client error: ${err.message}`);
+      this.circuitBreaker.recordFailure(err.message);
+    });
+    this.redisClient.on('close', () => {
+      if (!this.shuttingDown) {
+        this.circuitBreaker.tripOpen('redis_cache_connection_closed');
+      }
     });
 
     // 3. Kênh Redis Pub/Sub chuyên biệt để đồng bộ xóa L1 giữa nhiều instance Node.js
     this.redisSubscriber =
       typeof this.redisClient.duplicate === 'function'
-        ? this.redisClient.duplicate(redisOptions)
-        : new Redis(redisOptions);
+        ? this.redisClient.duplicate(subscriberOptions)
+        : new Redis(subscriberOptions);
 
     this.redisSubscriber.on('error', (err) => {
       this.logger.debug(`Redis subscriber error: ${err.message}`);
@@ -74,14 +140,27 @@ export class MultiLevelCacheService implements OnModuleDestroy {
     this.redisSubscriber.on('message', (channel: string, message: string) => {
       this.handleInvalidationMessage(channel, message);
     });
+    this.redisSubscriber.on('ready', () => {
+      if (!this.shuttingDown) {
+        void this.subscribeInvalidationChannel().catch((err) => {
+          this.logger.warn(
+            `Redis Pub/Sub resubscribe failed: ${(err as Error).message}`,
+          );
+        });
+      }
+    });
     this.redisSubscriber.on('close', () => {
       this.subscribed = false;
+      if (!this.shuttingDown) {
+        this.hasSubscriberDisconnected = true;
+      }
     });
 
     this.redisClient.connect().catch((err) => {
       this.logger.warn(
         `Redis connection failed: ${err.message}. Running degraded with L1 only.`,
       );
+      this.circuitBreaker.tripOpen(`initial_connect_failed: ${err.message}`);
     });
 
     this.initSubscriber().catch((err) => {
@@ -89,6 +168,13 @@ export class MultiLevelCacheService implements OnModuleDestroy {
         `Redis Pub/Sub subscriber failed: ${err.message}. Cross-instance L1 sync degraded.`,
       );
     });
+  }
+
+  private canUseRedis(): boolean {
+    return (
+      this.redisClient.status === 'ready' &&
+      this.circuitBreaker.getState() !== 'OPEN'
+    );
   }
 
   getInstanceId(): string {
@@ -126,8 +212,45 @@ export class MultiLevelCacheService implements OnModuleDestroy {
 
   private async initSubscriber(): Promise<void> {
     await this.redisSubscriber.connect();
-    await this.redisSubscriber.subscribe(CACHE_INVALIDATION_CHANNEL);
-    this.subscribed = true;
+    if (!this.subscribed) {
+      await this.subscribeInvalidationChannel();
+    }
+  }
+
+  /**
+   * Đăng ký (hoặc đăng ký lại sau khi Redis reconnect) kênh Pub/Sub invalidation.
+   * Nếu subscriber vừa mất kết nối trước đó, xóa sạch toàn bộ L1 RAM ngay sau khi
+   * subscribe thành công để quét hết dữ liệu có thể đã bị trôi tin nhắn Pub/Sub (0% stale data).
+   */
+  private async subscribeInvalidationChannel(): Promise<void> {
+    if (this.subscribingPromise) {
+      return this.subscribingPromise;
+    }
+
+    const work = (async () => {
+      await this.redisSubscriber.subscribe(CACHE_INVALIDATION_CHANNEL);
+      this.subscribed = true;
+
+      if (this.hasSubscriberDisconnected) {
+        this.hasSubscriberDisconnected = false;
+        this.l1Cache.clear();
+        for (const key of this.inFlight.keys()) {
+          this.invalidatedInFlight.add(key);
+        }
+        this.logger.warn(
+          'Redis Pub/Sub reconnected -> resubscribed and cleared local L1 cache to prevent stale data.',
+        );
+      }
+    })();
+
+    this.subscribingPromise = work;
+    try {
+      await work;
+    } finally {
+      if (this.subscribingPromise === work) {
+        this.subscribingPromise = null;
+      }
+    }
   }
 
   /**
@@ -165,20 +288,24 @@ export class MultiLevelCacheService implements OnModuleDestroy {
   async get<T>(key: string): Promise<T | null> {
     // Bước 1: Kiểm tra L1
     const l1Hit = this.l1Cache.get(key);
-    if (l1Hit) {
+    if (l1Hit !== undefined) {
       return JSON.parse(l1Hit) as T;
     }
 
-    // Bước 2: Miss L1 -> Kiểm tra L2
-    try {
-      const l2Hit = await this.redisClient.get(key);
-      if (l2Hit) {
-        // Nạp ngược lại vào L1
-        this.l1Cache.set(key, l2Hit);
-        return JSON.parse(l2Hit) as T;
-      }
-    } catch (error) {
-      this.logger.error(`Redis GET error for key ${key}: ${error}`);
+    // Bước 2: Miss L1 -> Kiểm tra L2 dưới sự bảo vệ của Circuit Breaker (fail-fast khi Redis tắt)
+    if (!this.canUseRedis()) {
+      return null;
+    }
+
+    const l2Hit = await this.circuitBreaker.execute<string | null>(
+      async () => this.redisClient.get(key),
+      () => null,
+    );
+
+    if (l2Hit !== null) {
+      // Nạp ngược lại vào L1
+      this.l1Cache.set(key, l2Hit);
+      return JSON.parse(l2Hit) as T;
     }
 
     return null;
@@ -209,19 +336,18 @@ export class MultiLevelCacheService implements OnModuleDestroy {
 
     // Tạo duy nhất 1 Promise thực thi L2 lookup -> DB fetcher -> backfill Cache
     const flight = (async (): Promise<T> => {
-      if (this.redisClient.status === 'ready') {
-        try {
-          const l2Hit = await this.redisClient.get(key);
-          if (l2Hit !== null) {
-            if (!this.invalidatedInFlight.has(key)) {
-              this.l1Cache.set(key, l2Hit, {
-                ttl: Math.min(ttlSeconds, 15) * 1000,
-              });
-            }
-            return JSON.parse(l2Hit) as T;
+      if (this.canUseRedis()) {
+        const l2Hit = await this.circuitBreaker.execute<string | null>(
+          async () => this.redisClient.get(key),
+          () => null,
+        );
+        if (l2Hit !== null) {
+          if (!this.invalidatedInFlight.has(key)) {
+            this.l1Cache.set(key, l2Hit, {
+              ttl: Math.min(ttlSeconds, 15) * 1000,
+            });
           }
-        } catch (error) {
-          this.logger.error(`Redis GET error for key ${key}: ${error}`);
+          return JSON.parse(l2Hit) as T;
         }
       }
 
@@ -232,7 +358,7 @@ export class MultiLevelCacheService implements OnModuleDestroy {
         (value !== null && value !== undefined) || options.cacheNull === true;
 
       if (shouldCache && !this.invalidatedInFlight.has(key)) {
-        await this.set(key, value, ttlSeconds);
+        await this.set(key, value, ttlSeconds, options.indexKey);
       }
 
       return value;
@@ -249,7 +375,12 @@ export class MultiLevelCacheService implements OnModuleDestroy {
     }
   }
 
-  async set(key: string, value: unknown, ttlSeconds: number = 60): Promise<void> {
+  async set(
+    key: string,
+    value: unknown,
+    ttlSeconds: number = 60,
+    indexKey?: string,
+  ): Promise<void> {
     const serialized = JSON.stringify(value);
 
     // Ghi vào L1
@@ -257,23 +388,122 @@ export class MultiLevelCacheService implements OnModuleDestroy {
       ttl: Math.min(ttlSeconds, 15) * 1000,
     });
 
-    // Ghi vào L2
-    try {
-      await this.redisClient.setex(key, ttlSeconds, serialized);
-    } catch (error) {
-      this.logger.error(`Redis SET error for key ${key}: ${error}`);
+    // Ghi vào L2 (bỏ qua ngay nếu Redis đang tắt / mạch OPEN)
+    if (!this.canUseRedis()) {
+      return;
+    }
+
+    await this.circuitBreaker.execute<void>(
+      async () => {
+        if (indexKey && typeof this.redisClient.sadd === 'function') {
+          const indexTtl = Math.max(ttlSeconds + 5, 60);
+          await Promise.all([
+            this.redisClient.setex(key, ttlSeconds, serialized),
+            this.redisClient.sadd(indexKey, key),
+            this.redisClient.expire(indexKey, indexTtl),
+          ]);
+        } else {
+          await this.redisClient.setex(key, ttlSeconds, serialized);
+        }
+      },
+      () => undefined,
+    );
+  }
+
+  async invalidateKeysAndIndex(
+    keys: readonly string[],
+    indexKey?: string,
+    pattern?: string,
+    options?: CacheInvalidateOptions,
+  ): Promise<void> {
+    for (const key of keys) {
+      this.evictLocalKey(key);
+    }
+    if (pattern) {
+      this.evictL1ByPattern(pattern);
+    }
+
+    if (!this.canUseRedis()) {
+      if (options?.throwOnError) {
+        throw new Error('Redis cache unavailable (circuit open or disconnected)');
+      }
+      return;
+    }
+
+    if (typeof this.redisClient.eval !== 'function') {
+      await Promise.all([
+        ...keys.map((key) => this.del(key, options)),
+        ...(pattern ? [this.delByPattern(pattern, options)] : []),
+      ]);
+      return;
+    }
+
+    let capturedError: unknown = null;
+    const completed = await this.circuitBreaker.execute<boolean>(
+      async () => {
+        try {
+          await this.redisClient.eval(
+            INVALIDATE_KEYS_AND_INDEX_LUA,
+            keys.length,
+            ...keys,
+            CACHE_INVALIDATION_CHANNEL,
+            this.instanceId,
+            indexKey ?? '',
+            pattern ?? '',
+          );
+          return true;
+        } catch (error) {
+          capturedError = error;
+          throw error;
+        }
+      },
+      () => false,
+    );
+
+    if (!completed) {
+      const err =
+        capturedError ??
+        new Error('Redis Lua invalidation timed out or circuit open');
+      this.logger.error(`Redis Lua invalidation error: ${err}`);
+      if (options?.throwOnError) {
+        throw err;
+      }
     }
   }
 
   async del(key: string, options?: CacheInvalidateOptions): Promise<void> {
     this.evictLocalKey(key);
-    try {
-      await this.redisClient.del(key);
-      await this.publishInvalidation('key', key);
-    } catch (error) {
-      this.logger.error(`Redis DEL error for key ${key}: ${error}`);
+
+    if (!this.canUseRedis()) {
       if (options?.throwOnError) {
-        throw error;
+        throw new Error('Redis cache unavailable (circuit open or disconnected)');
+      }
+      return;
+    }
+
+    let capturedError: unknown = null;
+    const completed = await this.circuitBreaker.execute<boolean>(
+      async () => {
+        try {
+          await Promise.all([
+            this.redisClient.del(key),
+            this.publishInvalidation('key', key),
+          ]);
+          return true;
+        } catch (error) {
+          capturedError = error;
+          throw error;
+        }
+      },
+      () => false,
+    );
+
+    if (!completed) {
+      const err =
+        capturedError ?? new Error(`Redis DEL timed out or circuit open for key ${key}`);
+      this.logger.error(`Redis DEL error for key ${key}: ${err}`);
+      if (options?.throwOnError) {
+        throw err;
       }
     }
   }
@@ -285,14 +515,36 @@ export class MultiLevelCacheService implements OnModuleDestroy {
     // Xóa trong L1 của instance hiện tại
     this.evictL1ByPattern(pattern);
 
-    // Xóa trong L2 bằng con trỏ SCAN + UNLINK (không gây block luồng đơn Redis như KEYS *)
-    try {
-      await this.scanAndUnlink(pattern);
-      await this.publishInvalidation('pattern', pattern);
-    } catch (error) {
-      this.logger.error(`Redis DEL by pattern error: ${error}`);
+    if (!this.canUseRedis()) {
       if (options?.throwOnError) {
-        throw error;
+        throw new Error('Redis cache unavailable (circuit open or disconnected)');
+      }
+      return;
+    }
+
+    // Xóa trong L2 bằng con trỏ SCAN + UNLINK (không gây block luồng đơn Redis như KEYS *)
+    let capturedError: unknown = null;
+    const completed = await this.circuitBreaker.execute<boolean>(
+      async () => {
+        try {
+          await this.scanAndUnlink(pattern);
+          await this.publishInvalidation('pattern', pattern);
+          return true;
+        } catch (error) {
+          capturedError = error;
+          throw error;
+        }
+      },
+      () => false,
+    );
+
+    if (!completed) {
+      const err =
+        capturedError ??
+        new Error(`Redis DEL by pattern timed out or circuit open for ${pattern}`);
+      this.logger.error(`Redis DEL by pattern error: ${err}`);
+      if (options?.throwOnError) {
+        throw err;
       }
     }
   }
@@ -398,6 +650,7 @@ export class MultiLevelCacheService implements OnModuleDestroy {
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.shuttingDown = true;
     this.subscribed = false;
     this.invalidationListeners.clear();
     await Promise.all([

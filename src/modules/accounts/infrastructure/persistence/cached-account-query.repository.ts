@@ -60,6 +60,7 @@ export class CachedAccountQueryRepository
       cacheKey,
       30,
       () => this.prismaQueryRepo.listByOwner(userId, options),
+      { indexKey: accountCacheKeys.userListIndex(userId) },
     );
   }
 }

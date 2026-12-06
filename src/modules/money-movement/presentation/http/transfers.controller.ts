@@ -38,7 +38,7 @@ export class TransfersController {
   @ApiResponse(successResponse(200, 'Replay of existing transfer with identical Idempotency-Key', transferResponseSchema))
   @ApiResponse(errorResponse(400, 'VALIDATION_ERROR, SAME_ACCOUNT_TRANSFER hoặc HTTP_ERROR khi thiếu Idempotency-Key'))
   @ApiResponse(errorResponse(404, 'ACCOUNT_NOT_FOUND: Source or destination account not found'))
-  @ApiResponse(errorResponse(409, 'INSUFFICIENT_FUNDS hoặc ACCOUNT_NOT_ACTIVE'))
+  @ApiResponse(errorResponse(409, 'INSUFFICIENT_FUNDS, ACCOUNT_NOT_ACTIVE, IDEMPOTENCY_KEY_REUSED hoặc TRANSFER_IN_PROGRESS'))
   @ApiResponse(errorResponse(429, 'RATE_LIMIT_EXCEEDED: vượt giới hạn tốc độ chuyển khoản'))
   @RateLimit({ tier: 'transfers', capacity: 20, windowMs: 10_000 })
   @Post()

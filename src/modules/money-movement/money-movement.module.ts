@@ -21,9 +21,17 @@ import {
   RISK_CONTROL,
   type RiskControlPort,
 } from "./application/ports/risk-control.port";
+import {
+  ACCOUNT_NUMBER_RESOLVER,
+  TRANSFER_IDEMPOTENCY,
+  type AccountNumberResolverPort,
+  type TransferIdempotencyPort,
+} from "./application/ports/transfer-idempotency.port";
 import { PrismaUnitOfWork } from "./infrastructure/persistence/prisma-unit-of-work";
 import { PrismaTransactionQuery } from "./infrastructure/persistence/prisma-transaction-query";
 import { RedisAtomicReservationService } from "./infrastructure/cache/redis-atomic-reservation.service";
+import { RedisTransferIdempotencyService } from "./infrastructure/cache/redis-transfer-idempotency.service";
+import { CachedAccountNumberResolverService } from "./infrastructure/cache/cached-account-number-resolver.service";
 import { RedisRiskControlService } from "./infrastructure/risk/redis-risk-control.service";
 import { WithdrawSettlementWorker } from "./infrastructure/workers/withdraw-settlement.worker";
 
@@ -43,6 +51,16 @@ import { WithdrawSettlementWorker } from "./infrastructure/workers/withdraw-sett
     {
       provide: RISK_CONTROL,
       useExisting: RedisRiskControlService,
+    },
+    RedisTransferIdempotencyService,
+    {
+      provide: TRANSFER_IDEMPOTENCY,
+      useExisting: RedisTransferIdempotencyService,
+    },
+    CachedAccountNumberResolverService,
+    {
+      provide: ACCOUNT_NUMBER_RESOLVER,
+      useExisting: CachedAccountNumberResolverService,
     },
     WithdrawSettlementWorker,
     {
@@ -88,8 +106,25 @@ import { WithdrawSettlementWorker } from "./infrastructure/workers/withdraw-sett
         reservation: BalanceReservationPort,
         settlement: WithdrawSettlementPort,
         riskControl: RiskControlPort,
-      ) => new TransferMoneyUseCase(uow, reservation, settlement, riskControl),
-      inject: [UNIT_OF_WORK, BALANCE_RESERVATION, WITHDRAW_SETTLEMENT, RISK_CONTROL],
+        transferIdempotency: TransferIdempotencyPort,
+        accountNumberResolver: AccountNumberResolverPort,
+      ) =>
+        new TransferMoneyUseCase(
+          uow,
+          reservation,
+          settlement,
+          riskControl,
+          transferIdempotency,
+          accountNumberResolver,
+        ),
+      inject: [
+        UNIT_OF_WORK,
+        BALANCE_RESERVATION,
+        WITHDRAW_SETTLEMENT,
+        RISK_CONTROL,
+        TRANSFER_IDEMPOTENCY,
+        ACCOUNT_NUMBER_RESOLVER,
+      ],
     },
     {
       provide: GetTransactionHistoryUseCase,

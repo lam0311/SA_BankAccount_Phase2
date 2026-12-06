@@ -51,6 +51,17 @@ export interface CreateTransferInput {
   idempotencyKey: string;
 }
 
+export interface CommitAtomicTransferInput {
+  sourceAccountId: string;
+  destinationAccountId: string;
+  initiatedByUserId: string;
+  amount: string;
+  newSourceBalance: string;
+  newDestBalance: string;
+  description?: string | null;
+  idempotencyKey: string;
+}
+
 export interface TransferRecord {
   id: string;
   sourceAccountId: string;
@@ -76,6 +87,7 @@ export interface TransactionExecutionResult {
 export interface MoneyMovementTransactionContext {
   accounts: {
     lockForUpdate(accountId: string): Promise<AccountSnapshot | null>;
+    lockManyForUpdate?(accountIds: readonly string[]): Promise<AccountSnapshot[]>;
     findByAccountNumber(accountNumber: string): Promise<AccountSnapshot | null>;
     updateBalance(accountId: string, newBalance: string): Promise<void>;
   };
@@ -86,6 +98,7 @@ export interface MoneyMovementTransactionContext {
        idempotencyKey: string,
      ): Promise<TransactionEntryRecord | null>;
      create(input: CreateTransactionEntryInput): Promise<TransactionEntryRecord>;
+     createMany?(inputs: readonly CreateTransactionEntryInput[]): Promise<void>;
    };
 
   transfers: {
@@ -95,6 +108,7 @@ export interface MoneyMovementTransactionContext {
     ): Promise<TransferRecord | null>;
 
     create(input: CreateTransferInput): Promise<TransferRecord>;
+    commitAtomicTransfer?(input: CommitAtomicTransferInput): Promise<TransferRecord>;
   };
 }
 

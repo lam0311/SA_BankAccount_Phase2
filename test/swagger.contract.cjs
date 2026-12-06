@@ -8,8 +8,9 @@ const { AuthController } = require('../dist/modules/identity/presentation/http/a
 const { AccountsController } = require('../dist/modules/accounts/presentation/http/accounts.controller');
 const { TransactionController } = require('../dist/modules/money-movement/presentation/http/transactions.controller');
 const { TransfersController } = require('../dist/modules/money-movement/presentation/http/transfers.controller');
+const { HealthController } = require('../dist/modules/health/presentation/http/health.controller');
 
-const controllers = [AuthController, AccountsController, TransactionController, TransfersController];
+const controllers = [AuthController, AccountsController, TransactionController, TransfersController, HealthController];
 const dependencies = [...new Set(controllers.flatMap(controller =>
   Reflect.getMetadata('design:paramtypes', controller) ?? []))];
 class DocumentationModule {}
@@ -42,20 +43,27 @@ async function main() {
     const document = await response.json();
     assert.equal((await fetch(`${origin}/api/docs`)).status, 200);
     assert.equal(document.servers[0].url, '/');
+    const publicPaths = new Set([
+      '/api/v1/auth/register',
+      '/api/v1/auth/login',
+      '/api/v1/auth/refresh',
+      '/api/v1/health',
+    ]);
     const operations = [];
     for (const [path, methods] of Object.entries(document.paths)) {
       assert.ok(path.startsWith('/api/v1/'), path);
       assert.ok(!path.includes('/api/v1/api/v1/'), path);
+      const isPublic = publicPaths.has(path);
       for (const [method, operation] of Object.entries(methods)) {
         operations.push(`${method} ${path}`);
         assert.ok(operation.tags.every(tag => document.tags.some(item => item.name === tag)));
-        if (path.includes('/auth/')) {
-          assert.ok(!operation.security?.length, 'Auth routes must be public');
+        if (isPublic) {
+          assert.ok(!operation.security?.length, `${path} must be public`);
         } else {
           assert.deepEqual(operation.security, [{ 'access-token': [] }]);
         }
         for (const [status, result] of Object.entries(operation.responses)) {
-          assert.ok(result.headers['X-Request-Id']);
+          assert.ok(result.headers['X-Request-Id'], `${method} ${path} ${status} missing X-Request-Id header`);
           if (status === '204') {
             assert.ok(!result.content, '204 must have no response body');
           } else {
@@ -67,10 +75,10 @@ async function main() {
         }
         assert.ok(operation.responses['400']);
         assert.ok(operation.responses['500']);
-        if (!path.includes('/auth/')) assert.ok(operation.responses['401']);
+        if (!isPublic) assert.ok(operation.responses['401'], `${method} ${path} must document 401`);
       }
     }
-    assert.equal(operations.length, 9);
+    assert.equal(operations.length, 14);
     const schemas = document.components.schemas;
     assert.ok(schemas.RegisterDto.required.includes('confirmPassword'));
     assert.ok(new RegExp(schemas.RegisterDto.properties.password.pattern)
@@ -90,6 +98,30 @@ async function main() {
     assert.ok(transfer.parameters.some(parameter =>
       parameter.in === 'header' && parameter.name === 'Idempotency-Key' && parameter.required));
     assert.deepEqual(responseSchema(transfer, '200'), responseSchema(transfer, '201'));
+    const txPost = document.paths['/api/v1/accounts/{accountId}/transactions'].post;
+    assert.ok(txPost.parameters.some(parameter =>
+      parameter.in === 'header' && parameter.name === 'Idempotency-Key' && parameter.required));
+    assert.deepEqual(responseSchema(txPost, '200'), responseSchema(txPost, '201'));
+    const refresh = document.paths['/api/v1/auth/refresh'].post;
+    const refreshData = responseSchema(refresh, '200').properties.data;
+    assert.ok(refreshData.properties.accessToken);
+    assert.ok(refreshData.properties.refreshToken);
+    assert.ok(refresh.responses['401']);
+    const logout = document.paths['/api/v1/auth/logout'].post;
+    assert.deepEqual(logout.security, [{ 'access-token': [] }]);
+    assert.ok(responseSchema(logout, '200').properties.data.properties.loggedOut);
+    assert.ok(logout.responses['401']);
+    for (const action of ['freeze', 'unfreeze']) {
+      const op = document.paths[`/api/v1/accounts/{accountId}/${action}`].post;
+      assert.ok(responseSchema(op, '200').properties.data.properties.status);
+      assert.ok(op.responses['404']);
+      assert.ok(op.responses['409']);
+    }
+    const health = document.paths['/api/v1/health'].get;
+    const healthData = responseSchema(health, '200').properties.data;
+    assert.ok(healthData.properties.status);
+    assert.ok(healthData.properties.checks);
+    assert.ok(health.responses['503']);
     const user = responseSchema(document.paths['/api/v1/auth/register'].post, '201').properties.data;
     assert.ok(user.properties.createAt);
     assert.ok(!user.properties.passwordHash);

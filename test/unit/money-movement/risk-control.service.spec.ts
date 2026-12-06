@@ -74,6 +74,37 @@ describe('kiem soat han muc ngay, velocity va trang thai frozen', () => {
       expect(evalMock.mock.calls[0]).toContain('50000');
       expect(evalMock.mock.calls[0]).toContain('member-1');
     });
+
+    it('cat lenh eval bi treo (half-open socket) qua CircuitBreaker va fail-open SKIPPED', async () => {
+      const service = new RedisRiskControlService(undefined, makeConfig({}));
+      const hangingEval = jest.fn<AnyAsyncFn>(
+        () => new Promise(() => {}), // treo vo han gia lap TCP half-open
+      );
+      (service as any).redis = { status: 'ready', eval: hangingEval };
+
+      // Cho 5 lan loi de ngat mach sang OPEN (hoac timeout ~500ms/lan; test nhanh bang reject truoc 4 lan + 1 lan treo)
+      hangingEval
+        .mockRejectedValueOnce(new Error('ECONNRESET'))
+        .mockRejectedValueOnce(new Error('ECONNRESET'))
+        .mockRejectedValueOnce(new Error('ECONNRESET'))
+        .mockRejectedValueOnce(new Error('ECONNRESET'));
+
+      for (let i = 0; i < 4; i++) {
+        const res = await service.checkAndConsumeOutflow('acc-1', '50000');
+        expect(res.status).toBe('SKIPPED');
+      }
+
+      // Lan thu 5 bi treo -> CircuitBreaker cat sau ~500ms, tra SKIPPED va bat mach sang OPEN
+      const t0 = Date.now();
+      const timedOutRes = await service.checkAndConsumeOutflow('acc-1', '50000');
+      expect(timedOutRes.status).toBe('SKIPPED');
+      expect(Date.now() - t0).toBeLessThan(1200);
+
+      // Lan thu 6 khi mach OPEN -> fail-open tuc thi, khong goi eval nua
+      const fastSkip = await service.checkAndConsumeOutflow('acc-1', '50000');
+      expect(fastSkip.status).toBe('SKIPPED');
+      expect(hangingEval).toHaveBeenCalledTimes(5);
+    });
   });
 
   describe('WithdrawMoneyUseCase voi risk control va frozen', () => {

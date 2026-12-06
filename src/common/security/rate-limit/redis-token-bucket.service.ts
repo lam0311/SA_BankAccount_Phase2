@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger, OnModuleDestroy } from "@nestjs/common";
 import { ConfigType } from "@nestjs/config";
 import Redis from "ioredis";
 import redisConfig from "@src/common/config/redis.config";
+import { CircuitBreaker } from "@src/common/resilience";
 
 // Kiểu dữ liệu trả về sau mỗi lần xin 1 token để đi qua API
 export interface TokenBucketResult {
@@ -61,24 +62,48 @@ return { allowed, math.floor(tokens), retry_after_ms }
 export class RedisTokenBucketService implements OnModuleDestroy {
   private readonly logger = new Logger(RedisTokenBucketService.name);
   private readonly redisClient: Redis;
+  private readonly circuitBreaker: CircuitBreaker;
+  private shuttingDown = false;
 
   constructor(
     @Inject(redisConfig.KEY)
     private readonly config: ConfigType<typeof redisConfig>,
   ) {
+    this.circuitBreaker = new CircuitBreaker({
+      name: "redis-rate-limiter",
+      failureThreshold: 5,
+      resetTimeoutMs: 10_000,
+      successThreshold: 2,
+      commandTimeoutMs: 500,
+      halfOpenMaxProbes: 1,
+    });
+
     this.redisClient = new Redis({
       host: this.config.host,
       port: this.config.port,
       lazyConnect: true,          // Chỉ kết nối khi gọi connect()
       maxRetriesPerRequest: 1,
       connectTimeout: 2000,       // Quá 2 giây không nối được Redis thì bỏ qua
+      commandTimeout: 500,        // Cắt các lệnh eval đang treo trên socket half-open sau 500ms
       enableOfflineQueue: false,
+    });
+
+    this.redisClient.on("error", (err) => {
+      this.logger.warn(`Rate limiter Redis error: ${err.message}`);
+      this.circuitBreaker.recordFailure(err.message);
+    });
+
+    this.redisClient.on("close", () => {
+      if (!this.shuttingDown) {
+        this.circuitBreaker.tripOpen("redis_rate_limiter_connection_closed");
+      }
     });
 
     this.redisClient.connect().catch((err) => {
       this.logger.warn(
         `Redis rate limiter connection failed: ${err.message}. Failing open.`,
       );
+      this.circuitBreaker.tripOpen(`initial_connect_failed: ${err.message}`);
     });
   }
 
@@ -87,41 +112,53 @@ export class RedisTokenBucketService implements OnModuleDestroy {
     capacity: number,
     windowMs: number,
   ): Promise<TokenBucketResult> {
-    // Fail-open: nếu Redis đang rớt thì- tạm thời cho request đi qua để không làm sập
-    if (this.redisClient.status !== "ready") {
-      return { allowed: true, remaining: capacity, retryAfterSeconds: 0 };
+    const failOpen: TokenBucketResult = {
+      allowed: true,
+      remaining: capacity,
+      retryAfterSeconds: 0,
+    };
+
+    // Fail-open tức thì (< 0.1ms) nếu Redis chưa sẵn sàng hoặc cầu dao đang OPEN
+    if (
+      this.redisClient.status !== "ready" ||
+      this.circuitBreaker.getState() === "OPEN"
+    ) {
+      return failOpen;
     }
 
-    try {
-      const now = Date.now();
-      // Gọi lệnh EVAL chạy đoạn Lua trên Redis.
-      const result = (await this.redisClient.eval(
-        TOKEN_BUCKET_LUA,
-        1,
-        key,
-        String(capacity),
-        String(windowMs),
-        String(now),
-      )) as [number, number, number];
+    return this.circuitBreaker.execute<TokenBucketResult>(
+      async () => {
+        const now = Date.now();
+        // Gọi lệnh EVAL chạy đoạn Lua trên Redis.
+        const result = (await this.redisClient.eval(
+          TOKEN_BUCKET_LUA,
+          1,
+          key,
+          String(capacity),
+          String(windowMs),
+          String(now),
+        )) as [number, number, number];
 
-      const [allowedFlag, remaining, retryAfterMs] = result;
+        const [allowedFlag, remaining, retryAfterMs] = result;
 
-      return {
-        allowed: allowedFlag === 1,
-        remaining: Math.max(0, remaining),
-        // HTTP Header Retry-After chuẩn quy định tính bằng giây
-        retryAfterSeconds:
-          retryAfterMs > 0 ? Math.ceil(retryAfterMs / 1000) : 0,
-      };
-    } catch (error) {
-      this.logger.warn(`Rate limiter Redis error: ${error}. Failing open.`);
-      return { allowed: true, remaining: capacity, retryAfterSeconds: 0 };
-    }
+        return {
+          allowed: allowedFlag === 1,
+          remaining: Math.max(0, remaining),
+          // HTTP Header Retry-After chuẩn quy định tính bằng giây
+          retryAfterSeconds:
+            retryAfterMs > 0 ? Math.ceil(retryAfterMs / 1000) : 0,
+        };
+      },
+      () => failOpen,
+    );
   }
 
   async onModuleDestroy(): Promise<void> {
-    if (this.redisClient.status !== "end") {
+    this.shuttingDown = true;
+    if (this.redisClient.status === "ready") {
       await this.redisClient.quit().catch(() => {});
+    } else if (this.redisClient.status !== "end") {
+      this.redisClient.disconnect();
     }
   }
 }
