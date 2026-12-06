@@ -27,8 +27,14 @@ import {
   type AccountNumberResolverPort,
   type TransferIdempotencyPort,
 } from "./application/ports/transfer-idempotency.port";
+import {
+  LEDGER_RECONCILIATION_DATA,
+  type LedgerReconciliationDataPort,
+} from "./application/ports/ledger-reconciliation.port";
 import { PrismaUnitOfWork } from "./infrastructure/persistence/prisma-unit-of-work";
 import { PrismaTransactionQuery } from "./infrastructure/persistence/prisma-transaction-query";
+import { PrismaLedgerReconciliationRepository } from "./infrastructure/persistence/prisma-ledger-reconciliation.repository";
+import { LedgerReconciliationService } from "./application/services/ledger-reconciliation.service";
 import { RedisAtomicReservationService } from "./infrastructure/cache/redis-atomic-reservation.service";
 import { RedisTransferIdempotencyService } from "./infrastructure/cache/redis-transfer-idempotency.service";
 import { CachedAccountNumberResolverService } from "./infrastructure/cache/cached-account-number-resolver.service";
@@ -79,6 +85,17 @@ import { WithdrawSettlementWorker } from "./infrastructure/workers/withdraw-sett
     {
       provide: TRANSACTION_QUERY,
       useClass: PrismaTransactionQuery,
+    },
+    PrismaLedgerReconciliationRepository,
+    {
+      provide: LEDGER_RECONCILIATION_DATA,
+      useExisting: PrismaLedgerReconciliationRepository,
+    },
+    {
+      provide: LedgerReconciliationService,
+      useFactory: (dataPort: LedgerReconciliationDataPort) =>
+        new LedgerReconciliationService(dataPort),
+      inject: [LEDGER_RECONCILIATION_DATA],
     },
     {
       provide: DepositMoneyUseCase,
@@ -132,6 +149,11 @@ import { WithdrawSettlementWorker } from "./infrastructure/workers/withdraw-sett
       inject: [TRANSACTION_QUERY],
     },
   ],
-  exports: [BALANCE_RESERVATION, WITHDRAW_SETTLEMENT, RISK_CONTROL],
+  exports: [
+    BALANCE_RESERVATION,
+    WITHDRAW_SETTLEMENT,
+    RISK_CONTROL,
+    LedgerReconciliationService,
+  ],
 })
 export class MoneyMovementModule {}
